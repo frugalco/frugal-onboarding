@@ -256,10 +256,11 @@ This removes all created resources including roles, users, policies, and credent
 **In each monitored AWS account, the script creates:**
 - 1 IAM Role (e.g., `frugal-readonly`)
 - 1 Custom IAM Policy (`FrugalExtendedReadOnly`)
-- 4 Policy Attachments:
+- 5 Policy Attachments:
   - `ViewOnlyAccess` (AWS managed)
   - `AmazonBedrockReadOnly` (AWS managed)
   - `ComputeOptimizerReadOnlyAccess` (AWS managed)
+  - `AWSPriceListServiceFullAccess` (AWS managed)
   - `FrugalExtendedReadOnly` (custom)
 - Trust relationships for cross-account access
 
@@ -283,6 +284,7 @@ Both authentication methods receive identical permissions:
 | `ViewOnlyAccess` (AWS managed) | Read-only access to EC2, S3, RDS, Lambda, CloudWatch, and most AWS services |
 | `AmazonBedrockReadOnly` (AWS managed) | Read-only access to AWS Bedrock AI models, configuration, and diagnostics |
 | `ComputeOptimizerReadOnlyAccess` (AWS managed) | Read-only access to AWS Compute Optimizer rightsizing recommendations |
+| `AWSPriceListServiceFullAccess` (AWS managed) | Access to the AWS Price List API for service pricing data (the API is read-only) |
 | `FrugalExtendedReadOnly` (custom) | Cost Explorer, billing, CloudWatch Logs filtering/queries, and Performance Insights |
 
 **Extended Permissions Details:**
@@ -290,6 +292,7 @@ Both authentication methods receive identical permissions:
 - **CloudWatch Logs**: `logs:FilterLogEvents` for log samples, `logs:StartQuery`/`GetQueryResults`/`StopQuery` for Logs Insights queries (Lambda memory analysis)
 - **Performance Insights**: RDS database performance metrics and dimension key analysis
 - **Compute Optimizer**: Rightsizing recommendations for EC2, RDS, and other resources
+- **Pricing API**: Public AWS service pricing data via `pricing:DescribeServices`, `pricing:GetProducts`, `pricing:GetAttributeValues`, `pricing:ListPriceLists`, `pricing:GetPriceListFileUrl` (these are the only actions in the namespace — all read-only)
 - **Organizations**: View organizational structure and accounts
 - **Bedrock AI**: View foundation models, custom models, guardrails, knowledge bases, agents, and invocation logging
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## [2026-05-25]
+
+### Added - attach AWSPriceListServiceFullAccess for Pricing API access
+
 ## [2026-05-06]
 
 ### Added

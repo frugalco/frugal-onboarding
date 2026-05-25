@@ -217,6 +217,8 @@ READONLY_POLICIES_WITH_DESC=(
     "arn:aws:iam::aws:policy/AmazonBedrockReadOnly|Read-only access to AWS Bedrock AI models, configuration, and diagnostics"
     # Compute Optimizer read-only access (rightsizing recommendations for EC2, RDS, etc.)
     "arn:aws:iam::aws:policy/ComputeOptimizerReadOnlyAccess|Read-only access to AWS Compute Optimizer rightsizing recommendations"
+    # Pricing API access (DescribeServices, GetProducts, ListPriceLists, etc. — read-only by nature)
+    "arn:aws:iam::aws:policy/AWSPriceListServiceFullAccess|Access to AWS Price List API for service pricing data (read-only)"
 )
 
 # Extract just the policy ARNs for easy access
