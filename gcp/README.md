@@ -118,6 +118,8 @@ This removes the service account and all associated permissions.
   - Cloud Billing API (`cloudbilling.googleapis.com`) for billing export detection
   - Cloud Resource Manager API (`cloudresourcemanager.googleapis.com`) for project-level IAM management
   - Vertex AI API (`aiplatform.googleapis.com`) for AI/ML resource access
+  - Cloud SQL Admin API (`sqladmin.googleapis.com`) for Cloud SQL instance metadata
+  - AlloyDB API (`alloydb.googleapis.com`) for AlloyDB cluster metadata
 
 ### 2. Creates Custom Roles
 - **storage.metadata.reader**: Allows listing GCS buckets and viewing metadata without accessing file contents

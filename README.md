@@ -22,6 +22,7 @@ graph TB
     subgraph obs[📊 Observability Platforms]
         DD[🟣 Datadog]
         NR[🟢 New Relic]
+        CX[🟣 Coralogix]
     end
 
     subgraph devops[🔧 Source Control]
@@ -47,6 +48,7 @@ graph TB
 | 🟠 **Amazon Web Services** | Workload Identity Federation | Billing Data, Logs, Metrics, Configuration |
 | 🟣 **Datadog** | API + Application Keys | Billing Data, Logs, Metrics, Configuration |
 | 🟢 **New Relic** | User API Key | Billing Data, Logs, Metrics, Configuration |
+| 🟣 **Coralogix** | Team API Key (Bearer) | Usage Units, Logs, Metrics |
 | 🔴 **GitLab** | Personal Access Token | Repository Data, CI/CD Pipelines |
 | ⚫ **GitHub** | Personal Access Token | Repository Data, Actions Workflows |
 
@@ -110,6 +112,18 @@ Located in `datadog/` directory
   - Secure credential storage and management
 
 [View Datadog Setup Guide →](datadog/README.md)
+
+### 🟣 Coralogix
+Located in `coralogix/` directory
+
+- **Setup**: Documentation-based — connect directly in the Frugal UI (no script)
+- **Features**:
+  - Team API key authentication, read-only via `DataQuerying` + `DataUsage` presets
+  - Automatic region detection from your Coralogix login URL
+  - Usage-unit, log, and metric collection for cost attribution
+  - Unit-based cost model with configurable unit price
+
+[View Coralogix Setup Guide →](coralogix/README.md)
 
 ### 🔴 GitLab
 Located in `gitlab/` directory
@@ -186,6 +200,13 @@ cd datadog
 ./frugal-datadog-setup.sh
 ```
 
+### For Coralogix Users
+
+Coralogix is connected directly in the Frugal UI — there's no script to run.
+Create a team API key in Coralogix (see the [Coralogix guide](coralogix/README.md)),
+then paste your Coralogix login URL and key into the Coralogix card on Frugal's
+onboarding screen. Frugal detects your region from the URL automatically.
+
 ### For GitLab Users
 ```bash
 cd gitlab
@@ -227,6 +248,12 @@ All our onboarding scripts follow security best practices:
 - Custom roles with least privilege permissions
 - Keys stored securely with restricted file permissions
 
+### GCP → Coralogix Access
+- Team API key authentication (Bearer token)
+- Read-only via `DataQuerying` + `DataUsage` permission presets
+- Key stored securely (encrypted at rest), never in plaintext
+- Region auto-detected from the tenant login URL
+
 ## Prerequisites
 
 ### For GCP Setup
@@ -255,6 +282,11 @@ All our onboarding scripts follow security best practices:
 - Active Datadog account
 - Admin permissions to create service accounts and roles
 - Access to Settings → Access Management
+
+### For Coralogix Setup
+- Active Coralogix account
+- Permission to create a team-level API key (Data Flow → API Keys)
+- Your Coralogix login URL (e.g. `https://yourteam.app.us2.coralogix.com`)
 
 ### For GitLab Setup
 - Active GitLab account (GitLab.com or self-hosted)

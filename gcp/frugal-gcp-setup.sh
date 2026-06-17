@@ -180,7 +180,7 @@ set_project() {
 
 # Function to check and enable required APIs
 check_and_enable_apis() {
-    local required_apis=("iam.googleapis.com" "cloudbilling.googleapis.com" "cloudresourcemanager.googleapis.com" "aiplatform.googleapis.com")
+    local required_apis=("iam.googleapis.com" "cloudbilling.googleapis.com" "cloudresourcemanager.googleapis.com" "aiplatform.googleapis.com" "sqladmin.googleapis.com" "alloydb.googleapis.com")
     
     print_info "Checking required APIs..."
     

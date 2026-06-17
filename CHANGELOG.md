@@ -1,5 +1,13 @@
 # Changelog
 
+## [2026-06-17]
+
+### Added
+- GCP onboarding now enables the Cloud SQL and AlloyDB APIs
+
+### Documentation
+- Added a Coralogix onboarding guide
+
 ## [2026-05-25]
 
 ### Added - attach AWSPriceListServiceFullAccess for Pricing API access
