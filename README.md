@@ -52,6 +52,10 @@ graph TB
 | 🔴 **GitLab** | Personal Access Token | Repository Data, CI/CD Pipelines |
 | ⚫ **GitHub** | Personal Access Token | Repository Data, Actions Workflows |
 
+> **AI Instrumentation:** Frugal can also attribute your own application's AI/LLM
+> spend per call site via the Frugal Metrics SDK — a *push* integration, separate
+> from the read-only connectors above. See [AI Instrumentation](#ai-instrumentation).
+
 ## Supported Cloud Providers
 
 ### 🔵 Google Cloud Platform (GCP)
@@ -137,6 +141,27 @@ Located in `gitlab/` directory
   - Secure credential storage and token validation
 
 [View GitLab Setup Guide →](gitlab/README.md)
+
+## AI Instrumentation
+
+Beyond connecting to providers for **read-only** cost data, Frugal can also
+instrument your own application to attribute **AI/LLM spend down to the exact
+file and function** that issued each model call. Unlike the integrations above,
+this is a *push* model: you add a lightweight SDK to your service and it emits
+telemetry to Frugal — there's no cloud account to grant access to.
+
+### 🤖 Frugal Metrics
+Located in `frugal-metrics/` directory
+
+- **Setup**: Documentation-based — install the SDK and wrap your AI clients (no script)
+- **Features**:
+  - One-line wrap for OpenAI, Anthropic, and AWS Bedrock clients (Node.js & Python)
+  - Per-call-site attribution (file + function) of tokens, latency, errors, and cost
+  - Proportional dollar attribution from real provider billing — accurate, not estimated
+  - Safe by default: no-op when unconfigured, never alters your model traffic
+  - Powers targeted, dollar-quantified **Frugal Fixes** (prompt caching, trimming, …)
+
+[View Frugal Metrics Setup Guide →](frugal-metrics/README.md)
 
 ## Quick Start
 

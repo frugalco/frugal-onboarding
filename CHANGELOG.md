@@ -1,5 +1,9 @@
 # Changelog
 
+## [2026-06-29]
+
+### Documentation - Add an onboarding guide for Frugal Metrics — instrument your OpenAI, Anthropic, and AWS Bedrock clients (Node.js & Python) to attribute AI spend down to each call site.
+
 ## [2026-06-17]
 
 ### Added

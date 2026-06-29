@@ -1,0 +1,15 @@
+{
+  "name": "frugal-metrics-node-hello-world",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Minimal Frugal Metrics instrumentation example (Node.js)",
+  "scripts": {
+    "start": "node index.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "^0.30.0",
+    "@frugalco/frugal-sdk-node": "^0.2.0",
+    "openai": "^4.0.0"
+  }
+}
