@@ -285,12 +285,13 @@ Both authentication methods receive identical permissions:
 | `AmazonBedrockReadOnly` (AWS managed) | Read-only access to AWS Bedrock AI models, configuration, and diagnostics |
 | `ComputeOptimizerReadOnlyAccess` (AWS managed) | Read-only access to AWS Compute Optimizer rightsizing recommendations |
 | `AWSPriceListServiceFullAccess` (AWS managed) | Access to the AWS Price List API for service pricing data (the API is read-only) |
-| `FrugalExtendedReadOnly` (custom) | Cost Explorer, billing, CloudWatch Logs filtering/queries, and Performance Insights |
+| `FrugalExtendedReadOnly` (custom) | Cost Explorer, billing, CloudWatch Logs filtering/queries, Performance Insights, and S3 encryption configuration |
 
 **Extended Permissions Details:**
 - **Cost Explorer & Billing**: View cost trends, analyze spending by service/region/tags
 - **CloudWatch Logs**: `logs:FilterLogEvents` for log samples, `logs:StartQuery`/`GetQueryResults`/`StopQuery` for Logs Insights queries (Lambda memory analysis)
 - **Performance Insights**: RDS database performance metrics and dimension key analysis
+- **S3 Encryption Config**: `s3:GetEncryptionConfiguration` to detect the SSE-KMS-without-bucket-key cost trap (per-object KMS calls inflate costs when bucket keys are disabled)
 - **Compute Optimizer**: Rightsizing recommendations for EC2, RDS, and other resources
 - **Pricing API**: Public AWS service pricing data via `pricing:DescribeServices`, `pricing:GetProducts`, `pricing:GetAttributeValues`, `pricing:ListPriceLists`, `pricing:GetPriceListFileUrl` (these are the only actions in the namespace — all read-only)
 - **Organizations**: View organizational structure and accounts
@@ -338,6 +339,11 @@ The custom `FrugalExtendedReadOnly` policy provides access to:
 - `pi:DescribeDimensionKeys` for identifying top contributors to load
 - `pi:GetDimensionKeyDetails` for detailed dimension key information
 - Requires Performance Insights to be enabled on your RDS instances
+
+**S3 Encryption Configuration**:
+- `s3:GetEncryptionConfiguration` for reading per-bucket default encryption settings
+- Detects the SSE-KMS-without-bucket-key cost trap (per-object KMS calls inflate costs when bucket keys are disabled)
+- Available in both WIF and IAM user modes
 
 ## Security Features
 

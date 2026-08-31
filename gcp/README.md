@@ -8,6 +8,7 @@ The `frugal-gcp-setup.sh` script automates the process of:
 - Creating a GCP service account with read-only permissions
 - Setting up service account impersonation for secure access from Frugal's infrastructure
 - Configuring access to billing data, logs, metrics, and other GCP resources
+- Auditing your GKE clusters for Kubernetes cost analysis (via `frugal-gke-setup.sh`)
 
 ## Prerequisites
 
@@ -55,6 +56,18 @@ These tools improve functionality but are not required:
   - Install: `brew install jq` (macOS) or `apt-get install jq` (Linux)
 - **bq** - BigQuery CLI (part of gcloud SDK)
   - The script will fall back to `gcloud alpha bq` if `bq` is not available
+
+### GKE Cost Analysis Prerequisites
+
+If you run Google Kubernetes Engine, three extra things are needed before Frugal can report the cost of each Kubernetes workload (instead of a single cluster total) and flag workloads whose CPU/memory requests far exceed actual usage:
+
+1. **GKE Cost Allocation** enabled on each cluster — off by default, free to enable
+2. **Detailed** BigQuery billing export (`gcp_billing_export_resource_v1_*`) — the standard export is not sufficient
+3. **Monitoring access in every project that hosts a cluster** — pass them all to `--additional-projects`
+
+> **⚠️ Enable GKE Cost Allocation as early as possible.** There is **no backfill** — data only accrues from the moment you enable it, and it takes **up to 3 days** to appear in BigQuery. Enabling it on the day of an analysis yields nothing.
+
+Full details, cost impact, and the `frugal-gke-setup.sh` reference: **[GKE Cost Analysis Prerequisites →](GKE_COST_TRAPS.md)**
 
 ## Quick Start
 
@@ -120,6 +133,17 @@ This removes the service account and all associated permissions.
   - Vertex AI API (`aiplatform.googleapis.com`) for AI/ML resource access
   - Cloud SQL Admin API (`sqladmin.googleapis.com`) for Cloud SQL instance metadata
   - AlloyDB API (`alloydb.googleapis.com`) for AlloyDB cluster metadata
+  - Kubernetes Engine API (`container.googleapis.com`) for GKE cluster discovery — best-effort
+  - Cloud Monitoring API (`monitoring.googleapis.com`) for workload utilization metrics — best-effort
+
+  **Note**: the first six are required — setup stops if one cannot be enabled. The two
+  GKE APIs are best-effort: if an org policy or a missing permission blocks them, the
+  script warns and carries on, and the GKE audit degrades to whatever it can still see.
+  They are skipped entirely under `--skip-gke`.
+
+  APIs are enabled in the primary project only. If you pass `--additional-projects`,
+  enable `container.googleapis.com` and `monitoring.googleapis.com` yourself in each of
+  those projects — otherwise clusters hosted there are invisible to the GKE audit.
 
 ### 2. Creates Custom Roles
 - **storage.metadata.reader**: Allows listing GCS buckets and viewing metadata without accessing file contents
@@ -158,9 +182,22 @@ The following roles are granted in the primary project and all additional projec
 The script automatically:
 - Checks if BigQuery billing export is configured
 - Searches for billing export tables in the primary project and all additional projects
-- Identifies tables matching common billing export patterns (e.g., `gcp_billing_export_v1_*`)
+- Identifies tables matching common billing export patterns:
+  - `gcp_billing_export_resource_v1_*` — the **detailed usage cost** export. This is what Frugal wants: it carries the GKE Cost Allocation namespace/workload labels needed for per-workload Kubernetes cost.
+  - `gcp_billing_export_v1_*` — the standard export. Usable for general cost tracking, but it does **not** carry the GKE Cost Allocation labels, so per-workload Kubernetes cost is not possible from it.
 - Displays found billing tables in an easy-to-copy format for use in Frugal
 - Provides guidance if billing export needs to be set up
+
+If you only have the standard export, enable the detailed one at **GCP Console → Billing → Billing export → Detailed usage cost**. Both can be enabled at the same time. See [GKE Cost Analysis Prerequisites](GKE_COST_TRAPS.md) for why this matters.
+
+### 6. GKE Cluster Audit
+
+At the end of a normal run, the script chains into `frugal-gke-setup.sh`, which:
+- Discovers your GKE clusters across the primary and additional projects
+- Reports which clusters have GKE Cost Allocation enabled, and what your billing export costs in BigQuery today
+- Offers (interactively only, with per-cluster confirmation) to enable Cost Allocation
+
+Pass `--skip-gke` to `frugal-gcp-setup.sh` to suppress this and handle GKE separately. See [GKE Cost Analysis Prerequisites](GKE_COST_TRAPS.md) for the full `frugal-gke-setup.sh` reference.
 
 ## Security Features
 
@@ -186,7 +223,7 @@ Primary Project ID:
   my-project-123
 
 BigQuery Billing Export Table(s) Found:
-  my-project-123.billing_dataset.gcp_billing_export_v1_01C382_962BAA_264210
+  my-project-123.billing_dataset.gcp_billing_export_resource_v1_01C382_962BAA_264210
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 ```
@@ -199,6 +236,8 @@ To complete the setup:
 4. Frugal will use secure impersonation to access your GCP resources
 
 **Note**: If multiple billing tables are found across different projects, you can configure them all in Frugal for comprehensive cost tracking.
+
+**Note**: If the only table found matches `gcp_billing_export_v1_*`, that is the standard export. It works for general cost tracking, but per-workload Kubernetes cost needs the detailed export (`gcp_billing_export_resource_v1_*`) — see [GKE Cost Analysis Prerequisites](GKE_COST_TRAPS.md).
 
 ## Troubleshooting
 
@@ -217,6 +256,13 @@ To complete the setup:
 - Visit: https://console.cloud.google.com/billing/YOUR_BILLING_ACCOUNT_ID/export
 - Billing exports can be in any of your projects - use `--additional-projects` to search multiple projects
 
+### No GKE / Kubernetes Data
+- Check the export type: per-workload Kubernetes cost requires the **detailed** export (`gcp_billing_export_resource_v1_*`), not the standard one
+- Check that GKE Cost Allocation is enabled on each cluster (it is off by default and set per cluster)
+- Allow up to 3 days after enabling — there is no backfill, so no data exists for any period before you enabled it
+- Clusters in projects not listed in `--additional-projects` are silently invisible
+- Full guide: [GKE Cost Analysis Prerequisites](GKE_COST_TRAPS.md)
+
 ## Adding More Permissions
 
 To add additional read-only roles:
@@ -227,6 +273,7 @@ To add additional read-only roles:
 ## Best Practices
 
 1. **Use impersonation mode** for production environments (more secure than key files)
-2. **Enable billing export** to BigQuery for cost analysis
-3. **Review permissions regularly** to ensure least privilege access
-4. **Monitor usage** through GCP audit logs
+2. **Enable the detailed billing export** to BigQuery for cost analysis (`gcp_billing_export_resource_v1_*`)
+3. **Enable GKE Cost Allocation early** if you run GKE — there is no backfill and a 3-day lag ([details](GKE_COST_TRAPS.md))
+4. **Review permissions regularly** to ensure least privilege access
+5. **Monitor usage** through GCP audit logs

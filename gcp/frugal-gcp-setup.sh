@@ -35,6 +35,7 @@ show_usage() {
     echo "Options:"
     echo "  --impersonate <frugal-service-account>  Set up impersonation (recommended)"
     echo "  --additional-projects <project-ids>     Comma-separated list of additional project IDs"
+    echo "  --skip-gke                               Skip the GKE cost-analysis prerequisite audit"
     echo "  --undo                                   Remove service account and permissions"
     echo "  [key-file-path]                          Path for service account key (direct auth mode)"
     echo ""
@@ -72,6 +73,7 @@ ADDITIONAL_PROJECTS=()
 UNDO_MODE=false
 IMPERSONATE_MODE=false
 KEY_FILE_PATH=""
+SKIP_GKE=false
 
 # Parse arguments
 shift 2  # Remove first two args (sa-name and project-id)
@@ -103,6 +105,10 @@ while [[ $# -gt 0 ]]; do
         --additional-projects)
             IFS=',' read -ra ADDITIONAL_PROJECTS <<< "$2"
             shift 2
+            ;;
+        --skip-gke)
+            SKIP_GKE=true
+            shift
             ;;
         *)
             # Assume it's a key file path (direct auth mode)
@@ -178,34 +184,124 @@ set_project() {
     fi
 }
 
+# Enables one API in the ACTIVE project. Returns non-zero if it could not be enabled;
+# the caller decides whether that is fatal.
+enable_api() {
+    local api="$1"
+
+    # Check if API is enabled
+    if gcloud services list --enabled --filter="config.name:${api}" --format="value(config.name)" | grep -q "${api}"; then
+        print_info "API ${api} is already enabled"
+        return 0
+    fi
+
+    print_info "Enabling API ${api}..."
+    if ! gcloud services enable "${api}"; then
+        return 1
+    fi
+    print_info "API ${api} enabled successfully"
+    # Wait a bit for the API to be fully enabled
+    sleep 5
+}
+
 # Function to check and enable required APIs
 check_and_enable_apis() {
     local required_apis=("iam.googleapis.com" "cloudbilling.googleapis.com" "cloudresourcemanager.googleapis.com" "aiplatform.googleapis.com" "sqladmin.googleapis.com" "alloydb.googleapis.com")
-    
+
+    # container.googleapis.com is what lets the audit enumerate GKE clusters at all -
+    # without it the audit would report "no GKE here" on an estate full of clusters.
+    # monitoring.googleapis.com is what Frugal reads workload utilization through.
+    #
+    # BEST-EFFORT, never required. An org policy that blocks the Container API, or a
+    # missing serviceusage permission on it, must not abort onboarding for a customer
+    # who may not even run GKE: the whole point of the GKE work is that it degrades
+    # rather than fails, and the audit already treats a disabled Container API as the
+    # legitimate verdict "no GKE here". Losing these costs the Kubernetes findings,
+    # not the service account.
+    #
+    # Both are needed in EVERY project that hosts clusters, but this function only
+    # acts on the active project (no --project below), so for --additional-projects
+    # they must be enabled manually - see gcp/README.md.
+    local gke_apis=()
+    if [ "${SKIP_GKE}" != true ]; then
+        gke_apis=("container.googleapis.com" "monitoring.googleapis.com")
+    fi
+
     print_info "Checking required APIs..."
-    
+
+    local api
     for api in "${required_apis[@]}"; do
-        # Check if API is enabled
-        if gcloud services list --enabled --filter="config.name:${api}" --format="value(config.name)" | grep -q "${api}"; then
-            print_info "API ${api} is already enabled"
-        else
-            print_info "Enabling API ${api}..."
-            if gcloud services enable "${api}"; then
-                print_info "API ${api} enabled successfully"
-                # Wait a bit for the API to be fully enabled
-                sleep 5
-            else
-                print_error "Failed to enable API ${api}"
-                print_info "You may need to enable this API manually:"
-                echo "  gcloud services enable ${api}"
-                exit 1
-            fi
+        if ! enable_api "${api}"; then
+            print_error "Failed to enable API ${api}"
+            print_info "You may need to enable this API manually:"
+            echo "  gcloud services enable ${api}"
+            exit 1
         fi
     done
+
+    # Guarded: bash 3.2 with `set -u` treats "${empty_array[@]}" as an unbound variable.
+    if [ ${#gke_apis[@]} -gt 0 ]; then
+        for api in "${gke_apis[@]}"; do
+            if ! enable_api "${api}"; then
+                print_warning "Could not enable API ${api} - continuing without it"
+                print_info "Frugal's Kubernetes cost analysis needs it. To enable it later:"
+                echo "  gcloud services enable ${api}"
+                print_info "If you do not run GKE, re-run with --skip-gke to stop checking for it."
+            fi
+        done
+    fi
 }
 
 # Global variable to store found billing tables
 FOUND_BILLING_TABLES=()
+
+# The two billing export families, classified separately. Only the detailed export
+# carries the GKE Cost Allocation namespace/workload labels, so a substring match on
+# "billing_export" cannot tell a usable export from an unusable one.
+# The detailed prefix must always be tested BEFORE the standard one.
+DETAILED_BILLING_EXPORT_PREFIX="gcp_billing_export_resource_v1_"
+STANDARD_BILLING_EXPORT_PREFIX="gcp_billing_export_v1_"
+FOUND_DETAILED_BILLING_TABLES=()
+FOUND_STANDARD_BILLING_TABLES=()
+
+# Classifies a BigQuery table id as detailed / standard / other / none.
+classify_billing_table() {
+    local table_lower="$1"
+
+    case "${table_lower}" in
+        "${DETAILED_BILLING_EXPORT_PREFIX}"*)
+            echo "detailed"
+            ;;
+        "${STANDARD_BILLING_EXPORT_PREFIX}"*)
+            echo "standard"
+            ;;
+        *billing_export*)
+            echo "other"
+            ;;
+        *billing*export*|*export*billing*)
+            echo "other"
+            ;;
+        *)
+            echo "none"
+            ;;
+    esac
+}
+
+# Shown whenever no DETAILED export was found - whether the customer has a standard
+# export, an unrecognised one, or none at all. Keep this wording in sync with the skip
+# reason Frugal reports for the same condition.
+print_detailed_export_required_warning() {
+    print_warning "GCP detailed billing export is not enabled."
+    echo "  GKE per-workload cost attribution requires the detailed usage cost export"
+    echo "  (${DETAILED_BILLING_EXPORT_PREFIX}*), which carries the GKE Cost Allocation"
+    echo "  namespace/workload labels. The standard export"
+    echo "  (${STANDARD_BILLING_EXPORT_PREFIX}*) does not."
+    echo "  Enable it at: GCP Console -> Billing -> Billing export -> Detailed usage cost."
+    echo
+    echo "  Until it is enabled, Frugal sees no per-workload Kubernetes cost rows at all,"
+    echo "  which is indistinguishable from running no clusters. There is no gcloud"
+    echo "  command for this; the billing export is configured in the Console only."
+}
 
 # Function to search for billing tables in a specific project
 search_billing_tables_in_project() {
@@ -252,10 +348,26 @@ search_billing_tables_in_project() {
             [ -z "${table}" ] && continue
             local table_lower=$(echo "${table}" | tr '[:upper:]' '[:lower:]')
 
-            # Check if this looks like a billing export table
-            if [[ "${table_lower}" == *"billing_export"* ]] || [[ "${table_lower}" == *"billing"* && "${table_lower}" == *"export"* ]]; then
+            # Classify by prefix rather than by substring: the two export families are
+            # not interchangeable, and printing them as equally valid is what leads a
+            # customer to paste a standard export into Frugal and get silent zeros.
+            local export_kind=$(classify_billing_table "${table_lower}")
+
+            if [ "${export_kind}" != "none" ]; then
                 local full_table_name="${target_project}.${dataset}.${table}"
                 found_tables+=("${full_table_name}")
+
+                local export_label="Unrecognised billing export naming pattern"
+                case "${export_kind}" in
+                    detailed)
+                        export_label="Detailed usage cost (required for GKE per-workload cost)"
+                        FOUND_DETAILED_BILLING_TABLES+=("${full_table_name}")
+                        ;;
+                    standard)
+                        export_label="Standard usage cost (no GKE Cost Allocation labels)"
+                        FOUND_STANDARD_BILLING_TABLES+=("${full_table_name}")
+                        ;;
+                esac
 
                 echo
                 print_info "    Found BigQuery billing export table:"
@@ -263,6 +375,7 @@ search_billing_tables_in_project() {
                 echo "      Project: ${target_project}"
                 echo "      Dataset: ${dataset}"
                 echo "      Table: ${table}"
+                echo "      Export type: ${export_label}"
 
                 # Check if table name contains a billing account ID
                 if [[ "${table}" =~ [0-9A-F]{6}_[0-9A-F]{6}_[0-9A-F]{6} ]]; then
@@ -312,8 +425,10 @@ check_billing_export() {
     echo "  Visit: https://console.cloud.google.com/billing/${billing_account_id}/export"
     echo
 
-    # Reset global array
+    # Reset global arrays
     FOUND_BILLING_TABLES=()
+    FOUND_DETAILED_BILLING_TABLES=()
+    FOUND_STANDARD_BILLING_TABLES=()
 
     # Search in primary project
     search_billing_tables_in_project "${PROJECT_ID}"
@@ -330,11 +445,40 @@ check_billing_export() {
     if [ ${#FOUND_BILLING_TABLES[@]} -gt 0 ]; then
         print_info "Summary: Found ${#FOUND_BILLING_TABLES[@]} billing export table(s) across all projects"
         echo "The service account has been granted BigQuery Data Viewer role to access these tables."
+
+        # Report both families when both exist - customers commonly add the detailed
+        # export later without removing the standard one, and the standard export's
+        # presence must never mask the verdict.
+        if [ ${#FOUND_DETAILED_BILLING_TABLES[@]} -gt 0 ]; then
+            echo
+            print_info "Detailed usage cost export found (${#FOUND_DETAILED_BILLING_TABLES[@]}):"
+            for detailed_table in "${FOUND_DETAILED_BILLING_TABLES[@]}"; do
+                echo "  ${detailed_table}"
+            done
+        fi
+        if [ ${#FOUND_STANDARD_BILLING_TABLES[@]} -gt 0 ]; then
+            echo
+            print_info "Standard usage cost export found (${#FOUND_STANDARD_BILLING_TABLES[@]}):"
+            for standard_table in "${FOUND_STANDARD_BILLING_TABLES[@]}"; do
+                echo "  ${standard_table}"
+            done
+        fi
+        # Warn whenever no DETAILED export was found, not just when a standard one was.
+        # Tables that classify as "other" (a renamed or non-standard export) land in
+        # FOUND_BILLING_TABLES but in neither family, and would otherwise produce a
+        # reassuring "found N table(s)" with no verdict at all - the silent-zeros
+        # outcome this classification was added to prevent.
+        if [ ${#FOUND_DETAILED_BILLING_TABLES[@]} -eq 0 ]; then
+            echo
+            print_detailed_export_required_warning
+        fi
     else
         print_info "No billing export tables found in any configured project."
         echo "Billing exports might be configured in a different project."
         echo "Check the billing export configuration at:"
         echo "  https://console.cloud.google.com/billing/${billing_account_id}/export"
+        echo
+        print_detailed_export_required_warning
     fi
 }
 
@@ -586,6 +730,115 @@ display_summary() {
 
     echo
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+}
+
+# Function to report whether any project in scope hosts GKE clusters.
+# Deliberately cheap: --limit=1 per project, and no failure here ever blocks setup.
+#
+# Three-state on purpose. Collapsing "no clusters" into "could not look" would drop
+# the monitoring-access check - one of the three prerequisites this audit exists to
+# verify - for precisely the estate most likely to fail it, while printing a skip
+# message a customer reads as "nothing here needed checking".
+#   0  at least one cluster found
+#   1  every project answered cleanly and none has clusters
+#   2  at least one project could not be probed (API off, no permission, no project)
+has_gke_clusters() {
+    local projects_to_probe=("${PROJECT_ID}")
+    if [[ ${#ADDITIONAL_PROJECTS[@]} -gt 0 ]]; then
+        projects_to_probe+=("${ADDITIONAL_PROJECTS[@]}")
+    fi
+
+    local probe_project found probe_rc indeterminate=false
+    for probe_project in "${projects_to_probe[@]}"; do
+        [ -z "${probe_project}" ] && continue
+        probe_rc=0
+        found=$(gcloud container clusters list \
+            --project="${probe_project}" \
+            --limit=1 \
+            --format="value(name)" 2>/dev/null) || probe_rc=$?
+        # The probe discards stderr, so it cannot say WHY. The child script can - it
+        # classifies the same failure - so hand off rather than guess here.
+        if [ "${probe_rc}" -ne 0 ]; then
+            indeterminate=true
+            continue
+        fi
+        if [ -n "${found}" ]; then
+            return 0
+        fi
+    done
+
+    if [ "${indeterminate}" = true ]; then
+        return 2
+    fi
+    return 1
+}
+
+# Function to hand off to the GKE cost-analysis prerequisite audit.
+#
+# The child runs in its default mode (audit, then a TTY-gated offer), not
+# --audit-only: a customer sitting at the terminal should be able to finish the job
+# in one sitting, and the TTY gate plus the child's own per-cluster confirmation is
+# what keeps that safe. A piped or CI-driven run therefore still mutates nothing.
+#
+# This script runs under `set -euo pipefail`, so any non-zero exit from the child
+# would abort it after the service account was already created. The child's audit
+# path is contracted to exit 0 on findings; `|| true` here is the second belt.
+run_gke_audit() {
+    if [ "${SKIP_GKE}" = true ]; then
+        return 0
+    fi
+
+    local script_dir gke_script
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    gke_script="${script_dir}/frugal-gke-setup.sh"
+
+    # Built before the skip paths below so every manual-fallback hint carries the same
+    # arguments the chained run would have used. A hint that drops --additional-projects
+    # sends the operator to audit the primary project only, which is exactly the
+    # silently-invisible-clusters trap this audit exists to catch.
+    local gke_args=("${SERVICE_ACCOUNT_NAME}" "${PROJECT_ID}" "--service-account-email" "${SERVICE_ACCOUNT_EMAIL}")
+    if [[ ${#ADDITIONAL_PROJECTS[@]} -gt 0 ]]; then
+        local joined_projects
+        joined_projects=$(IFS=','; echo "${ADDITIONAL_PROJECTS[*]}")
+        gke_args+=("--additional-projects" "${joined_projects}")
+    fi
+
+    if [ ! -f "${gke_script}" ]; then
+        echo
+        print_warning "frugal-gke-setup.sh was not found next to this script. Skipping the GKE audit."
+        print_info "Run it yourself with: bash ${gke_script} ${gke_args[*]}"
+        return 0
+    fi
+    if [ ! -x "${gke_script}" ]; then
+        print_warning "Found ${gke_script} but it is not executable. Skipping the GKE audit."
+        print_info "Run it yourself with: bash ${gke_script} ${gke_args[*]}"
+        return 0
+    fi
+
+    # Only a clean "every project answered, none has clusters" skips the audit. If any
+    # project could not be probed, the audit runs anyway: the roles this script
+    # documents as its minimum do not include container.clusters.list, so that case is
+    # common, and it is the one where monitoring access most needs checking.
+    local probe_rc=0
+    has_gke_clusters || probe_rc=$?
+
+    if [ "${probe_rc}" -eq 1 ]; then
+        echo
+        print_info "No GKE clusters in the projects configured here - skipping the GKE audit."
+        print_info "If you do run GKE elsewhere, audit it with: bash ${gke_script} ${gke_args[*]}"
+        return 0
+    fi
+
+    echo
+    if [ "${probe_rc}" -eq 2 ]; then
+        print_warning "Could not confirm whether these projects host GKE clusters."
+        print_info "Running the audit anyway - it reports why, and still checks monitoring access."
+    else
+        print_info "GKE clusters detected - auditing Kubernetes cost-analysis prerequisites..."
+    fi
+    print_info "(skip this with --skip-gke)"
+
+    "${gke_script}" "${gke_args[@]}" || true
 }
 
 # Function to print a formatted table row
@@ -904,6 +1157,7 @@ main() {
         fi
         
         display_summary
+        run_gke_audit
     fi
 }
 

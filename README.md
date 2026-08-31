@@ -15,8 +15,9 @@ graph TB
     F[Frugal Code<br/>Read-Only Access]
 
     subgraph cloud[☁️ Cloud Providers]
-        GCP[🔵 Google Cloud Platform]
+        GCP[🔵 Google Cloud Platform<br/>+ GKE Workload Costs]
         AWS[🟠 Amazon Web Services]
+        AZ[🔷 Microsoft Azure]
     end
 
     subgraph obs[📊 Observability Platforms]
@@ -44,8 +45,9 @@ graph TB
 
 | Service | Authentication Method | Data Collected (Read-Only) |
 |---------|----------------------|-----------------------------|
-| 🔵 **Google Cloud Platform** | Service Account Impersonation | Billing Data, Logs, Metrics, Configuration |
+| 🔵 **Google Cloud Platform** | Service Account Impersonation | Billing Data, Logs, Metrics, Configuration, GKE Per-Workload Cost & Utilization |
 | 🟠 **Amazon Web Services** | Workload Identity Federation | Billing Data, Logs, Metrics, Configuration |
+| 🔷 **Microsoft Azure** | Workload Identity Federation | Billing Data, Logs, Metrics, Configuration |
 | 🟣 **Datadog** | API + Application Keys | Billing Data, Logs, Metrics, Configuration |
 | 🟢 **New Relic** | User API Key | Billing Data, Logs, Metrics, Configuration |
 | 🟣 **Coralogix** | Team API Key (Bearer) | Usage Units, Logs, Metrics |
@@ -61,7 +63,7 @@ graph TB
 ### 🔵 Google Cloud Platform (GCP)
 Located in `gcp/` directory
 
-- **Script**: `frugal-gcp-setup.sh`
+- **Scripts**: `frugal-gcp-setup.sh`, `frugal-gke-setup.sh`
 - **Features**:
   - Service account creation with read-only permissions
   - Service account impersonation (recommended)
@@ -70,8 +72,11 @@ Located in `gcp/` directory
   - Vertex AI and AI Platform access
   - Automatic BigQuery billing export detection across all projects
   - Custom storage metadata role for secure bucket listing
+  - GKE cluster audit for per-workload Kubernetes cost and utilization, run automatically at the end of setup (suppress with `--skip-gke`)
 
 [View GCP Setup Guide →](gcp/README.md)
+
+[View GKE Cost Analysis Prerequisites →](gcp/GKE_COST_TRAPS.md)
 
 ### 🟠 Amazon Web Services (AWS)
 Located in `aws/` directory
@@ -90,6 +95,24 @@ Located in `aws/` directory
   - Secure cross-cloud authentication from GCP
 
 [View AWS Setup Guide →](aws/README.md)
+
+### 🔷 Microsoft Azure
+Located in `azure/` directory
+
+- **Script**: `frugal-azure-setup.sh`
+- **Features**:
+  - App registration + service principal with Workload Identity Federation (recommended)
+  - **Multi-subscription support** with tenant-wide auto-discovery
+  - Tenant-wide monitoring (`--tenant-subscriptions all`)
+  - Filtered subscription discovery (by name pattern, management group, or state)
+  - Selective subscription monitoring (`--additional-subscriptions`)
+  - No role chaining needed — one service principal is valid tenant-wide
+  - Client secret authentication (alternative option)
+  - Built-in Reader + cost/monitoring/log roles for comprehensive read permissions
+  - Custom `FrugalExtendedReadOnly` role for Cost Management query/forecast access
+  - Secure cross-cloud authentication from GCP
+
+[View Azure Setup Guide →](azure/README.md)
 
 ### 🟢 New Relic
 Located in `newrelic/` directory
@@ -179,6 +202,16 @@ cd gcp
   --additional-projects "project-2,project-3"
 ```
 
+**GKE users**: the script chains into `frugal-gke-setup.sh` at the end to audit your clusters (pass `--skip-gke` to suppress). To run the audit on its own, read-only:
+```bash
+cd gcp
+./frugal-gke-setup.sh <service-account-name> <project-id> \
+  --additional-projects "project-2,project-3" \
+  --audit-only
+```
+
+> **⚠️ Enable GKE Cost Allocation as early as possible** — there is no backfill and up to a 3-day lag. See the [GKE Cost Analysis Prerequisites](gcp/GKE_COST_TRAPS.md).
+
 ### For AWS Users
 
 > **💡 Multi-Account Cost Visibility**: For organization-wide cost data, run the script from your **AWS Organizations management account**. Member accounts can only see their own costs.
@@ -211,6 +244,40 @@ cd aws
 ./frugal-aws-setup.sh <role-name> <account-id> \
   --wif <gcp-service-account>:<project-number> \
   --org-accounts 'Name=*-prod*'
+```
+
+### For Azure Users
+
+> **💡 Multi-Subscription Cost Visibility**: Roles are assigned per subscription. For EA/MCA invoice-level data, additionally grant the service principal a billing role in the Azure portal (Cost Management + Billing).
+
+**Single subscription:**
+```bash
+cd azure
+./frugal-azure-setup.sh <app-name> <subscription-id> --wif <gcp-service-account>:<subject-id>
+```
+
+**Multi-subscription (tenant-wide):**
+```bash
+cd azure
+./frugal-azure-setup.sh <app-name> <subscription-id> \
+  --wif <gcp-service-account>:<subject-id> \
+  --tenant-subscriptions all
+```
+
+**Multi-subscription (selective):**
+```bash
+cd azure
+./frugal-azure-setup.sh <app-name> <subscription-id> \
+  --wif <gcp-service-account>:<subject-id> \
+  --additional-subscriptions "11111111-...,22222222-..."
+```
+
+**Multi-subscription (filtered by pattern or management group):**
+```bash
+cd azure
+./frugal-azure-setup.sh <app-name> <subscription-id> \
+  --wif <gcp-service-account>:<subject-id> \
+  --tenant-subscriptions 'Name=*-prod*'   # or: mg:<management-group-id>
 ```
 
 ### For New Relic Users
@@ -246,7 +313,7 @@ All our onboarding scripts follow security best practices:
 - **Least privilege**: Only permissions necessary for cost monitoring
 - **No long-lived credentials**: Preference for token-based authentication
 - **Transparent operations**: Scripts show all changes before applying them
-- **Easy removal**: `--undo` flag to cleanly remove all created resources
+- **Easy removal**: `--undo` flag to cleanly remove all created resources (the one exception is `frugal-gke-setup.sh`, which creates no resources and [explains why disabling GKE Cost Allocation is not a safe rollback](gcp/GKE_COST_TRAPS.md#why---undo-refuses-to-do-anything))
 
 ## Authentication Architecture
 
@@ -260,6 +327,12 @@ All our onboarding scripts follow security best practices:
 - AWS trusts Google's OIDC provider
 - Frugal's GCP service account assumes AWS IAM role
 - No AWS credentials stored
+
+### GCP → Azure Access
+- Uses Workload Identity Federation
+- Entra ID trusts Google's OIDC issuer via a federated identity credential
+- Frugal's GCP service account exchanges its Google ID token for an Entra ID token
+- No Azure credentials stored
 
 ### GCP → New Relic Access
 - API key-based authentication
@@ -290,6 +363,11 @@ All our onboarding scripts follow security best practices:
   - OR `roles/owner` (includes all required permissions)
 - Active GCP project with billing enabled
 - For multi-project setup: same permissions in each additional project
+- For GKE per-workload cost analysis:
+  - **GKE Cost Allocation** enabled per cluster — off by default. **There is no backfill and it takes up to 3 days to appear in BigQuery**, so enable it as early as possible; enabling it on the day of an analysis yields nothing
+  - The **detailed** BigQuery billing export (`gcp_billing_export_resource_v1_*`) — the standard export does not carry the GKE Cost Allocation labels
+  - Cloud Monitoring access in **every project that hosts a cluster** (list them all in `--additional-projects`)
+  - See [GKE Cost Analysis Prerequisites](gcp/GKE_COST_TRAPS.md)
 
 ### For AWS Setup
 - `aws` CLI installed and configured
@@ -297,6 +375,13 @@ All our onboarding scripts follow security best practices:
 - IAM permissions to create roles/users and attach policies
 - Valid AWS account ID
 - **For multi-account setups**: Access to the AWS Organizations management account (for consolidated billing/cost visibility)
+
+### For Azure Setup
+- `az` CLI installed and signed in (`az login --tenant <tenant-id>`)
+- `jq` command-line JSON processor installed
+- Owner, User Access Administrator or Role Based Access Control Administrator on every subscription to monitor (custom-role creation needs Owner/UAA)
+- Permission to create app registrations in the Entra ID tenant
+- **For multi-subscription setups**: all subscriptions must be in the same Entra ID tenant
 
 ### For New Relic Setup
 - Active New Relic account

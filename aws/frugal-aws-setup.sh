@@ -1131,7 +1131,7 @@ create_extended_policy() {
 
     print_info "Checking for custom extended permissions policy..."
 
-    # Policy document with billing, CloudWatch Logs, and Performance Insights permissions
+    # Policy document with billing, CloudWatch Logs, Performance Insights, and S3 encryption config permissions
     local policy_document='{
         "Version": "2012-10-17",
         "Statement": [
@@ -1169,6 +1169,14 @@ create_extended_policy() {
                     "pi:GetDimensionKeyDetails"
                 ],
                 "Resource": "*"
+            },
+            {
+                "Sid": "S3EncryptionConfig",
+                "Effect": "Allow",
+                "Action": [
+                    "s3:GetEncryptionConfiguration"
+                ],
+                "Resource": "*"
             }
         ]
     }'
@@ -1185,7 +1193,7 @@ create_extended_policy() {
     create_output=$(aws iam create-policy \
         --policy-name "$policy_name" \
         --policy-document "$policy_document" \
-        --description "Extended read-only permissions for Cost Explorer, billing, CloudWatch Logs, and Performance Insights" \
+        --description "Extended read-only permissions for Cost Explorer, billing, CloudWatch Logs, Performance Insights, and S3 encryption configuration" \
         --tags "Key=Purpose,Value=FrugalIntegration" "Key=CreatedBy,Value=frugal-aws-setup" 2>&1)
 
     if [ $? -eq 0 ]; then
@@ -1351,9 +1359,9 @@ display_plan() {
     # Show custom policy for both WIF and IAM user modes
     local custom_policy_arn="arn:aws:iam::${ACCOUNT_ID}:policy/FrugalExtendedReadOnly"
     if echo "$current_policies" | grep -q "^${custom_policy_arn}$"; then
-        print_table_row "✓" "FrugalExtendedReadOnly (custom)" "Cost Explorer, billing, CloudWatch Logs filtering/queries, and Performance Insights"
+        print_table_row "✓" "FrugalExtendedReadOnly (custom)" "Cost Explorer, billing, CloudWatch Logs filtering/queries, Performance Insights, and S3 encryption configuration"
     else
-        print_table_row "+" "FrugalExtendedReadOnly (custom)" "Cost Explorer, billing, CloudWatch Logs filtering/queries, and Performance Insights"
+        print_table_row "+" "FrugalExtendedReadOnly (custom)" "Cost Explorer, billing, CloudWatch Logs filtering/queries, Performance Insights, and S3 encryption configuration"
     fi
     
     print_table_footer
@@ -1416,6 +1424,7 @@ display_summary() {
     echo "  - CloudWatch Logs FilterLogEvents for downloading log samples"
     echo "  - CloudWatch Logs Insights (StartQuery/GetQueryResults/StopQuery) for Lambda memory analysis"
     echo "  - RDS Performance Insights metrics and dimension keys"
+    echo "  - S3 GetEncryptionConfiguration for SSE-KMS bucket key cost analysis"
     
     # Show next steps
     echo
