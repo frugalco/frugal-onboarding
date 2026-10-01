@@ -57,6 +57,10 @@ graph TB
 > **AI Instrumentation:** Frugal can also attribute your own application's AI/LLM
 > spend per call site via the Frugal Metrics SDK — a *push* integration, separate
 > from the read-only connectors above. See [AI Instrumentation](#ai-instrumentation).
+>
+> **AI Assistants (MCP):** Connect Claude Code, Claude Desktop, Codex, or Cursor to your
+> Frugal project to explore cost traps and fixes from your editor. See
+> [AI Assistants (MCP)](#ai-assistants-mcp).
 
 ## Supported Cloud Providers
 
@@ -81,7 +85,7 @@ Located in `gcp/` directory
 ### 🟠 Amazon Web Services (AWS)
 Located in `aws/` directory
 
-- **Script**: `frugal-aws-setup.sh`
+- **Scripts**: `frugal-aws-setup.sh`, `frugal-eks-setup.sh`, `frugal-cur-setup.sh`
 - **Features**:
   - IAM role creation for Workload Identity Federation (recommended)
   - **Multi-account support via AWS Organizations** with auto-discovery
@@ -93,8 +97,12 @@ Located in `aws/` directory
   - ViewOnlyAccess policy for comprehensive read permissions
   - Custom Cost Explorer policy for billing data access
   - Secure cross-cloud authentication from GCP
+  - EKS cluster audit for Kubernetes utilization telemetry, run automatically at the end of setup (suppress with `--skip-eks`)
+  - Payer-account audit for the Cost and Usage Report and split cost allocation data, which attribute EKS spend per workload
 
 [View AWS Setup Guide →](aws/README.md)
+
+[View EKS Cost Analysis Prerequisites →](aws/EKS_PREREQUISITES.md)
 
 ### 🔷 Microsoft Azure
 Located in `azure/` directory
@@ -186,6 +194,25 @@ Located in `frugal-metrics/` directory
 
 [View Frugal Metrics Setup Guide →](frugal-metrics/README.md)
 
+## AI Assistants (MCP)
+
+Connect your AI assistant to Frugal so it can answer questions about your
+project's cost data from your editor or chat. Frugal hosts the MCP server — your
+assistant pulls data from it, and there's nothing to install or run.
+
+### 🔌 MCP Connect
+Located in `mcp/` directory
+
+- **Setup**: Documentation-based — copy a URL or command from the Frugal UI (no script)
+- **Features**:
+  - Hosted MCP server — nothing to install or run
+  - Works with Claude Code, Claude Desktop / claude.ai, Codex CLI, Codex Desktop, and Cursor
+  - Browser sign-in with your Frugal login — no API keys to create or rotate
+  - Ask about cost traps, fixes, and AI call-site spend right from your assistant
+  - Built-in `investigate` and `review` prompts for cost research and branch reviews
+
+[View MCP Connect Setup Guide →](mcp/README.md)
+
 ## Quick Start
 
 ### For GCP Users
@@ -245,6 +272,19 @@ cd aws
   --wif <gcp-service-account>:<project-number> \
   --org-accounts 'Name=*-prod*'
 ```
+
+**EKS users**: the script chains into `frugal-eks-setup.sh --audit-only` at the end to audit your clusters (pass `--skip-eks` to suppress). Per-workload Kubernetes analysis needs two independent things, and they live in different accounts:
+
+```bash
+cd aws
+# Utilization — per member account, wherever the clusters are
+./frugal-eks-setup.sh --audit-only
+
+# Cost attribution — in the PAYER account only; the script refuses to run elsewhere
+./frugal-cur-setup.sh --audit-only
+```
+
+> **⚠️ Enable both as early as possible** — neither has a backfill, the CUR takes up to 24 hours, and the right-sizing analysis needs a 7-day window. Unlike GKE, the telemetry here is **opt-in and billed**, so a missing prerequisite removes whole categories of analysis rather than making them less precise. See the [EKS Cost Analysis Prerequisites](aws/EKS_PREREQUISITES.md).
 
 ### For Azure Users
 
@@ -313,7 +353,7 @@ All our onboarding scripts follow security best practices:
 - **Least privilege**: Only permissions necessary for cost monitoring
 - **No long-lived credentials**: Preference for token-based authentication
 - **Transparent operations**: Scripts show all changes before applying them
-- **Easy removal**: `--undo` flag to cleanly remove all created resources (the one exception is `frugal-gke-setup.sh`, which creates no resources and [explains why disabling GKE Cost Allocation is not a safe rollback](gcp/GKE_COST_TRAPS.md#why---undo-refuses-to-do-anything))
+- **Easy removal**: `--undo` flag to cleanly remove all created resources. Two scripts qualify what "all" means rather than overstating it: `frugal-gke-setup.sh` creates no resources and [explains why disabling GKE Cost Allocation is not a safe rollback](gcp/GKE_COST_TRAPS.md#why---undo-refuses-to-do-anything), and `frugal-eks-setup.sh` / `frugal-cur-setup.sh` list what they deliberately leave behind — your log groups and your billing records
 
 ## Authentication Architecture
 
@@ -375,6 +415,12 @@ All our onboarding scripts follow security best practices:
 - IAM permissions to create roles/users and attach policies
 - Valid AWS account ID
 - **For multi-account setups**: Access to the AWS Organizations management account (for consolidated billing/cost visibility)
+- For EKS per-workload cost analysis:
+  - **Container Insights** (`amazon-cloudwatch-observability`) enabled per cluster — off by default, and **it bills you**, mostly for fluent-bit log ingestion rather than metrics. It is the *only* source of Kubernetes utilization on AWS, so without it the right-sizing analysis cannot run at all
+  - **Split cost allocation data** plus a CUR carrying `SPLIT_COST_ALLOCATION_DATA` and `RESOURCES` at `HOURLY` granularity — configured in the **payer** account
+  - The six `aws:eks:*` cost allocation tags **activated** — they are inactive by default, and an inactive tag never becomes a CUR column
+  - Read access to the CUR bucket — `s3:GetObject`, `s3:ListBucket`, `s3:GetBucketLocation` (`--cur-bucket`); cross-account also needs a bucket-policy grant
+  - See [EKS Cost Analysis Prerequisites](aws/EKS_PREREQUISITES.md)
 
 ### For Azure Setup
 - `az` CLI installed and signed in (`az login --tenant <tenant-id>`)

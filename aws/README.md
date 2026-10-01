@@ -2,6 +2,8 @@
 
 This script helps you configure Amazon Web Services (AWS) with read-only access to various services for monitoring and cost analysis purposes.
 
+> **Running EKS?** Per-workload Kubernetes cost analysis needs two prerequisites this script does not create on its own, in two different accounts. See **[EKS Cost Analysis Prerequisites](EKS_PREREQUISITES.md)** and the [three scripts](#the-three-scripts) below.
+
 ## Overview
 
 The `frugal-aws-setup.sh` script automates the process of:
@@ -9,6 +11,37 @@ The `frugal-aws-setup.sh` script automates the process of:
 - Setting up Workload Identity Federation (WIF) for secure cross-cloud access from GCP
 - Configuring access to cost data via Cost Explorer
 - Providing ViewOnlyAccess to monitor resources across all AWS services
+
+## The three scripts
+
+| Script | Runs in | Creates | What it unlocks |
+|--------|---------|---------|-----------------|
+| `frugal-aws-setup.sh` | Every account you onboard | IAM role/user and policies | Everything Frugal reads |
+| `frugal-eks-setup.sh` | Each account hosting EKS clusters | Nothing by default; the Container Insights addon on request | Kubernetes **utilization** — what workloads actually use |
+| `frugal-cur-setup.sh` | The **payer** account only | Nothing by default; a CUR and bucket policy on request | Kubernetes **cost attribution** — what each workload costs |
+
+`frugal-aws-setup.sh` chains into `frugal-eks-setup.sh --audit-only` at the end of a normal run; pass `--skip-eks` to suppress it. It **warns rather than fails** if the sibling script is missing, so onboarding still completes and still prints your credentials.
+
+`frugal-cur-setup.sh` is deliberately **not** chained. It must run in the AWS Organizations management account, while `frugal-aws-setup.sh` usually runs per member account — so it checks `organizations:DescribeOrganization` against your caller identity and refuses to run anywhere else. Running it in the member account that happens to host the cluster is the single most common way this step goes wrong.
+
+The two EKS scripts are **independent**. Split cost allocation data records what pods *reserved*, never what they used, so it cannot power the right-sizing analysis; Container Insights measures usage but knows nothing about money. Neither substitutes for the other.
+
+### EKS in one command each
+
+```bash
+# Utilization — in each account that hosts clusters
+./frugal-eks-setup.sh --audit-only
+
+# Cost attribution — in the payer account
+./frugal-cur-setup.sh --audit-only
+
+# Grant Frugal read access to the CUR bucket (one new IAM permission, scoped to that bucket)
+./frugal-aws-setup.sh <role-name> <account-id> --cur-bucket <cur-bucket-name>
+```
+
+Both audits are strictly read-only and never prompt. The **EKS** audit always exits 0 on findings, so it is safe to wire into CI. The **CUR** audit exits non-zero when it cannot confirm it is running in the payer account — either `organizations:DescribeOrganization` is unreadable, or the caller is a member account — so give it payer credentials, or expect a red build.
+
+> **⚠️ Neither prerequisite has a backfill**, the CUR takes up to 24 hours, and the right-sizing analysis needs a 7-day window. Enable both on day one of onboarding, not on analysis day. Unlike GKE, the telemetry here is **opt-in and billed** — a missing layer removes whole categories of analysis rather than making them less precise. [Full explanation →](EKS_PREREQUISITES.md)
 
 ## Prerequisites
 
@@ -244,6 +277,8 @@ This creates an IAM user in the primary account with access keys, and creates IA
 
 This removes all created resources including roles, users, policies, and credentials.
 
+The two EKS scripts have their own `--undo`, and each is explicit about what it does *not* reverse — `frugal-eks-setup.sh` leaves your CloudWatch log groups (they may be your only copy of those logs), and `frugal-cur-setup.sh` leaves the S3 bucket, your billing records, the account-wide preference and tag activations that other tooling may depend on, and any Cost and Usage Report it merely adopted rather than created. Both print the commands to finish by hand rather than running them.
+
 ## What the Script Does
 
 ### 1. Initial Setup
@@ -285,13 +320,15 @@ Both authentication methods receive identical permissions:
 | `AmazonBedrockReadOnly` (AWS managed) | Read-only access to AWS Bedrock AI models, configuration, and diagnostics |
 | `ComputeOptimizerReadOnlyAccess` (AWS managed) | Read-only access to AWS Compute Optimizer rightsizing recommendations |
 | `AWSPriceListServiceFullAccess` (AWS managed) | Access to the AWS Price List API for service pricing data (the API is read-only) |
-| `FrugalExtendedReadOnly` (custom) | Cost Explorer, billing, CloudWatch Logs filtering/queries, Performance Insights, and S3 encryption configuration |
+| `FrugalExtendedReadOnly` (custom) | Cost Explorer, billing, CloudWatch Logs filtering/queries, Performance Insights, S3 encryption configuration, CUR report discovery, and — only with `--cur-bucket` — read access to that one CUR bucket |
 
 **Extended Permissions Details:**
 - **Cost Explorer & Billing**: View cost trends, analyze spending by service/region/tags
 - **CloudWatch Logs**: `logs:FilterLogEvents` for log samples, `logs:StartQuery`/`GetQueryResults`/`StopQuery` for Logs Insights queries (Lambda memory analysis)
 - **Performance Insights**: RDS database performance metrics and dimension key analysis
 - **S3 Encryption Config**: `s3:GetEncryptionConfiguration` to detect the SSE-KMS-without-bucket-key cost trap (per-object KMS calls inflate costs when bucket keys are disabled)
+- **CUR discovery**: `cur:DescribeReportDefinitions` to locate the Cost and Usage Report — which bucket, which prefix, which columns. Granted by every run; reveals report definitions only, never their contents
+- **CUR bucket read** (only with `--cur-bucket`): `s3:GetObject`, `s3:ListBucket`, `s3:GetBucketLocation`, scoped to that one bucket. The only grant here that reads object **contents** — see the detail below
 - **Compute Optimizer**: Rightsizing recommendations for EC2, RDS, and other resources
 - **Pricing API**: Public AWS service pricing data via `pricing:DescribeServices`, `pricing:GetProducts`, `pricing:GetAttributeValues`, `pricing:ListPriceLists`, `pricing:GetPriceListFileUrl` (these are the only actions in the namespace — all read-only)
 - **Organizations**: View organizational structure and accounts
@@ -344,6 +381,17 @@ The custom `FrugalExtendedReadOnly` policy provides access to:
 - `s3:GetEncryptionConfiguration` for reading per-bucket default encryption settings
 - Detects the SSE-KMS-without-bucket-key cost trap (per-object KMS calls inflate costs when bucket keys are disabled)
 - Available in both WIF and IAM user modes
+
+**Cost and Usage Report discovery**:
+- `cur:DescribeReportDefinitions` for locating the CUR — which bucket, which prefix, which columns are enabled
+- Granted unconditionally, because finding the bucket is what this permission is for; requiring the bucket name in order to look it up would be circular
+- Reveals report definitions only, never their contents
+
+**CUR bucket read** — only with `--cur-bucket <bucket>`:
+- `s3:GetObject`, `s3:ListBucket` and `s3:GetBucketLocation`, scoped to that one bucket and never to `*`
+- The only grant in this policy that reads object **contents**. It is what makes per-workload EKS cost attribution possible: split cost allocation data lives in the CUR itself, not in any API
+- Not granted by default. A run without `--cur-bucket` preserves a grant an earlier run made rather than silently revoking it; pointing `--cur-bucket` at a different bucket replaces it
+- If your CUR shares a bucket with unrelated data, move it to its own bucket before granting
 
 ## Security Features
 
@@ -469,6 +517,12 @@ Example:
 
 # Remove all created resources
 ./frugal-aws-setup.sh <name> <account-id> --undo
+
+# Also grant read access to the Cost and Usage Report bucket (per-workload EKS costs)
+./frugal-aws-setup.sh <name> <account-id> --cur-bucket <cur-bucket-name>
+
+# Skip the chained EKS audit that otherwise runs at the end
+./frugal-aws-setup.sh <name> <account-id> --skip-eks
 ```
 
 ## Support
@@ -483,6 +537,7 @@ For issues or questions:
 
 After successful setup:
 1. Verify the role/user can access your AWS resources
-2. Configure Cost and Usage Reports if not already done
-3. Set up any additional monitoring or alerting
-4. Document the setup for your team
+2. Configure Cost and Usage Reports if not already done — `./frugal-cur-setup.sh --audit-only` in the payer account reports exactly what is missing
+3. If you run EKS, work through the [EKS Cost Analysis Prerequisites](EKS_PREREQUISITES.md)
+4. Set up any additional monitoring or alerting
+5. Document the setup for your team

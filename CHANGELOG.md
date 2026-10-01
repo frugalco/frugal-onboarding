@@ -1,5 +1,13 @@
 # Changelog
 
+## [2026-10-01]
+
+### Added
+- AWS EKS onboarding scripts and a prerequisites guide
+
+### Documentation
+- MCP Connect onboarding guide
+
 ## [2026-08-31]
 
 ### Added - add support for azure - audit GKE cost-allocation prerequisites during GCP onboarding

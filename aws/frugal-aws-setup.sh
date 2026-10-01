@@ -40,6 +40,12 @@ show_usage() {
     echo "  --assume-role <role-name>          Role to assume in additional accounts"
     echo "                                     (default: OrganizationAccountAccessRole)"
     echo "  --org-accounts <filter>            Auto-discover accounts from AWS Organizations"
+    echo "  --cur-bucket <bucket>              Also grant read access to this CUR bucket"
+    echo "                                     (s3:GetObject, s3:ListBucket, s3:GetBucketLocation)"
+    echo "                                     (cur:DescribeReportDefinitions, which locates the"
+    echo "                                     bucket, is always granted — see EKS_PREREQUISITES.md)"
+    echo "                                     (needed for EKS per-workload cost attribution)"
+    echo "  --skip-eks                         Do not run the EKS Container Insights audit"
     echo "  --undo                             Remove IAM role/user and associated resources"
     echo "  [credentials-file]                 Path for credentials file (IAM user mode)"
     echo ""
@@ -84,6 +90,9 @@ show_usage() {
     echo "  Undo (remove resources):"
     echo "    $0 frugal-readonly 123456789012 --undo"
     echo ""
+    echo "  Grant read access to the Cost and Usage Report (for EKS workload costs):"
+    echo "    $0 frugal-readonly 123456789012 --cur-bucket my-cur-bucket"
+    echo ""
     echo "Get service account email and project number from: Frugal UI → Setup → AWS Integration"
     echo "Prerequisites: Trust relationships must be set up in additional accounts"
 }
@@ -115,6 +124,10 @@ UNDO_MODE=false
 WIF_MODE=false
 CREDENTIALS_FILE=""
 CONFIGURED_ROLE_ARNS=()
+# S3 bucket holding the Cost and Usage Report. Frugal reads the CUR by streaming the
+# gzipped CSV, so it needs s3:GetObject - scoped to this one bucket, never to "*".
+CUR_BUCKET=""
+SKIP_EKS=false
 
 # Parse arguments
 shift 2  # Remove first two args (role-name and account-id)
@@ -173,6 +186,24 @@ while [[ $# -gt 0 ]]; do
         --org-accounts)
             ORG_FILTER="$2"
             shift 2
+            ;;
+        --cur-bucket)
+            if [[ -z "${2:-}" ]]; then
+                print_error "--cur-bucket requires an S3 bucket name"
+                exit 1
+            fi
+            # Validated here rather than at attach time: a typo becomes a policy
+            # statement that grants nothing and produces AccessDenied much later.
+            if ! [[ "$2" =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ ]]; then
+                print_error "Invalid S3 bucket name: $2"
+                exit 1
+            fi
+            CUR_BUCKET="$2"
+            shift 2
+            ;;
+        --skip-eks)
+            SKIP_EKS=true
+            shift
             ;;
         --additional-accounts)
             IFS=',' read -ra account_specs <<< "$2"
@@ -497,13 +528,45 @@ assume_role_for_account() {
     return 0
 }
 
+# The profile the caller invoked us with, captured before any assume-role overwrites it.
+# Empty when they used environment credentials or the default profile.
+ORIGINAL_AWS_PROFILE="${AWS_PROFILE:-}"
+
+# ...and the exported credentials, for the callers the line above cannot help: SSO
+# exports and CI/OIDC authenticate this way and set no profile at all. assume_role_for_account
+# overwrites all three, so restoring only the profile leaves such a caller on whatever the
+# CLI resolves by default -- a different account, or none -- for every later call,
+# including the chained EKS audit, where it reads as "no clusters found".
+ORIGINAL_AWS_ACCESS_KEY_ID="${AWS_ACCESS_KEY_ID:-}"
+ORIGINAL_AWS_SECRET_ACCESS_KEY="${AWS_SECRET_ACCESS_KEY:-}"
+ORIGINAL_AWS_SESSION_TOKEN="${AWS_SESSION_TOKEN:-}"
+
 # Function to restore primary account credentials
 restore_primary_credentials() {
-    # Unset temporary credentials to return to primary account
-    unset AWS_ACCESS_KEY_ID
-    unset AWS_SECRET_ACCESS_KEY
-    unset AWS_SESSION_TOKEN
-    unset AWS_PROFILE
+    # Restore the caller's own exported credentials, or clear the assumed ones when they
+    # had none. Unsetting unconditionally is what stranded env-var callers on the default
+    # profile after the first additional account.
+    if [ -n "${ORIGINAL_AWS_ACCESS_KEY_ID}" ]; then
+        export AWS_ACCESS_KEY_ID="${ORIGINAL_AWS_ACCESS_KEY_ID}"
+        export AWS_SECRET_ACCESS_KEY="${ORIGINAL_AWS_SECRET_ACCESS_KEY}"
+        if [ -n "${ORIGINAL_AWS_SESSION_TOKEN}" ]; then
+            export AWS_SESSION_TOKEN="${ORIGINAL_AWS_SESSION_TOKEN}"
+        else
+            unset AWS_SESSION_TOKEN
+        fi
+    else
+        unset AWS_ACCESS_KEY_ID
+        unset AWS_SECRET_ACCESS_KEY
+        unset AWS_SESSION_TOKEN
+    fi
+    # RESTORE the caller's profile rather than merely dropping it. Unsetting silently
+    # moves every later call -- including the chained EKS audit, which runs after the
+    # additional-accounts loop -- onto the default profile: a different account, or none.
+    if [ -n "${ORIGINAL_AWS_PROFILE}" ]; then
+        export AWS_PROFILE="${ORIGINAL_AWS_PROFILE}"
+    else
+        unset AWS_PROFILE
+    fi
 }
 
 # Function to discover accounts from AWS Organizations
@@ -1124,6 +1187,75 @@ update_custom_policy_if_changed() {
     fi
 }
 
+# Adds (or preserves) the CUR bucket read statement.
+#
+# Frugal reads the Cost and Usage Report by streaming the gzipped CSV out of S3 - no
+# Athena, no Glue, so none of those permissions are requested. What it does need is
+# s3:GetObject, and only on the CUR bucket: the base grant deliberately has no object
+# reads at all.
+#
+# PRESERVATION MATTERS HERE. update_custom_policy_if_changed replaces the whole document,
+# so a later run WITHOUT --cur-bucket would silently drop a grant an earlier run made and
+# break EKS cost attribution with no error anywhere. When --cur-bucket is absent, the
+# existing statement is therefore carried forward rather than dropped. Pointing
+# --cur-bucket at a different bucket replaces it; that is an explicit instruction.
+add_cur_bucket_statement() {
+    local document="$1"
+    local policy_exists="$2"
+    local policy_arn="$3"
+    local sid="CurBucketRead"
+
+    if [ -z "$CUR_BUCKET" ]; then
+        [ "$policy_exists" != true ] && { echo "$document"; return 0; }
+
+        local existing_stmt="" read_failed=false
+        local version_id vrc=0
+        version_id=$(aws iam get-policy --policy-arn "$policy_arn" \
+            --query 'Policy.DefaultVersionId' --output text 2>/dev/null) || vrc=$?
+        if [ "$vrc" -ne 0 ] || [ -z "$version_id" ] || [ "$version_id" = "None" ]; then
+            read_failed=true
+        else
+            local doc drc=0
+            doc=$(aws iam get-policy-version --policy-arn "$policy_arn" \
+                --version-id "$version_id" --query 'PolicyVersion.Document' --output json 2>/dev/null) || drc=$?
+            if [ "$drc" -ne 0 ] || [ -z "$doc" ]; then
+                read_failed=true
+            else
+                existing_stmt=$(echo "$doc" \
+                    | jq -c --arg sid "$sid" '[.Statement[]? | select(.Sid == $sid)] | first // empty' 2>/dev/null) || read_failed=true
+            fi
+        fi
+
+        # Emitting the document now would REVOKE a grant that may well be there -- the
+        # whole point of this branch is to preserve it. Say so loudly instead of turning
+        # an unreadable policy into a silent revocation.
+        if [ "$read_failed" = true ]; then
+            print_warning "Could not read the existing ${policy_name:-FrugalExtendedReadOnly} policy." >&2
+            print_warning "If a CUR bucket grant was made by an earlier run, re-run with --cur-bucket <bucket> to keep it." >&2
+        fi
+
+        if [ -n "$existing_stmt" ]; then
+            local kept_bucket
+            kept_bucket=$(echo "$existing_stmt" | jq -r '.Resource[0] // ""' | sed 's|^arn:aws[a-z-]*:s3:::||')
+            print_info "Preserving existing CUR bucket grant: ${kept_bucket}" >&2
+            echo "$document" | jq --argjson stmt "$existing_stmt" '.Statement += [$stmt]'
+            return 0
+        fi
+
+        echo "$document"
+        return 0
+    fi
+
+    print_info "Granting s3:GetObject, s3:ListBucket and s3:GetBucketLocation on the CUR bucket: ${CUR_BUCKET}" >&2
+    echo "$document" | jq --arg sid "$sid" --arg bucket "arn:aws:s3:::${CUR_BUCKET}" '
+        .Statement += [{
+            Sid: $sid,
+            Effect: "Allow",
+            Action: ["s3:GetObject", "s3:ListBucket", "s3:GetBucketLocation"],
+            Resource: [$bucket, ($bucket + "/*")]
+        }]'
+}
+
 # Function to create custom extended permissions policy
 create_extended_policy() {
     local policy_name="FrugalExtendedReadOnly"
@@ -1132,6 +1264,12 @@ create_extended_policy() {
     print_info "Checking for custom extended permissions policy..."
 
     # Policy document with billing, CloudWatch Logs, Performance Insights, and S3 encryption config permissions
+    #
+    # `cur:DescribeReportDefinitions` is granted unconditionally rather than alongside
+    # --cur-bucket, because it is what FINDS the bucket. Gating discovery on already
+    # knowing the bucket name is circular; and on its own the permission only lists
+    # report definitions (bucket, prefix, enabled columns) — reading the CUR still
+    # needs the s3:GetObject grant in the CurBucketRead statement below.
     local policy_document='{
         "Version": "2012-10-17",
         "Statement": [
@@ -1142,6 +1280,7 @@ create_extended_policy() {
                     "ce:Describe*",
                     "ce:Get*",
                     "ce:List*",
+                    "cur:DescribeReportDefinitions",
                     "account:GetAccountInformation",
                     "billing:Get*",
                     "organizations:Describe*",
@@ -1182,7 +1321,18 @@ create_extended_policy() {
     }'
 
     # Check if policy already exists
+    local policy_exists=false
     if aws iam get-policy --policy-arn "$policy_arn" &>/dev/null; then
+        policy_exists=true
+    fi
+
+    # Kept so the EntityAlreadyExists path below can re-derive the document as an
+    # UPDATE. Re-running add_cur_bucket_statement on the augmented copy would append the
+    # grant twice.
+    local base_policy_document="$policy_document"
+    policy_document=$(add_cur_bucket_statement "$policy_document" "$policy_exists" "$policy_arn")
+
+    if [ "$policy_exists" = true ]; then
         update_custom_policy_if_changed "$policy_arn" "$policy_document"
         return $?
     fi
@@ -1201,8 +1351,14 @@ create_extended_policy() {
         print_info "Custom extended permissions policy created successfully"
         # Don't add to global array - will be attached separately per account
     elif echo "$create_output" | grep -q "EntityAlreadyExists"; then
-        # Race condition: policy was created between our check and create attempt
-        update_custom_policy_if_changed "$policy_arn" "$policy_document"
+        # Race condition: policy was created between our check and create attempt.
+        # The policy EXISTS now, so the document has to be rebuilt as an update -- the
+        # one we hold was built with policy_exists=false, which makes
+        # add_cur_bucket_statement skip the preservation read. Replacing the whole
+        # document with that copy deletes the winner's CUR bucket grant.
+        local raced_document
+        raced_document=$(add_cur_bucket_statement "$base_policy_document" true "$policy_arn")
+        update_custom_policy_if_changed "$policy_arn" "$raced_document"
         return $?
     else
         print_error "Failed to create custom extended permissions policy"
@@ -1246,6 +1402,32 @@ attach_custom_policy() {
     fi
 }
 
+# Reads the bucket named by the CurBucketRead statement in the live FrugalExtendedReadOnly
+# policy, or nothing if the policy, the statement, or the caller's read permission is
+# absent. Both the consent screen and the summary need this: a run WITHOUT --cur-bucket
+# preserves an earlier grant, and a summary that stayed silent about it would omit the
+# one permission in this policy that reads object CONTENTS.
+read_cur_grant_bucket() {
+    local policy_arn="arn:aws:iam::${ACCOUNT_ID}:policy/FrugalExtendedReadOnly"
+    local version_id
+    version_id=$(aws iam get-policy --policy-arn "$policy_arn" \
+        --query 'Policy.DefaultVersionId' --output text 2>/dev/null) || return 0
+    if [ -z "$version_id" ] || [ "$version_id" = "None" ]; then
+        return 0
+    fi
+
+    # Every failure here is "no grant to report", never a reason to abort a run that has
+    # already made its changes -- so the pipeline's status is swallowed rather than left
+    # to trip `set -e` / `pipefail` in the caller.
+    local doc
+    doc=$(aws iam get-policy-version --policy-arn "$policy_arn" --version-id "$version_id" \
+        --query 'PolicyVersion.Document' --output json 2>/dev/null) || return 0
+    echo "$doc" \
+        | jq -r '[.Statement[]? | select(.Sid == "CurBucketRead") | .Resource[0]] | first // ""' 2>/dev/null \
+        | sed 's|^arn:aws[a-z-]*:s3:::||' || true
+    return 0
+}
+
 # Function to print a formatted table row
 print_table_row() {
     local status="$1"
@@ -1270,6 +1452,14 @@ print_table_footer() {
 display_plan() {
     echo
     print_info "=== AWS IAM Setup Plan ==="
+    echo
+    # The policy table below lists capabilities; nothing in it says what they are FOR or
+    # what this access cannot do. Both belong on screen at the prompt, not only in the
+    # README that nobody reads while a y/N is waiting.
+    echo "This grants Frugal read-only access so it can analyse what your AWS estate"
+    echo "costs and where that spend is wasted. It can read configuration, metrics and"
+    echo "billing data; it cannot create, modify or delete any resource, and it reads no"
+    echo "object contents beyond the CUR bucket named below, if you grant one."
     echo
     echo "Primary Account ID: ${ACCOUNT_ID}"
     echo "Role/User Name: ${ROLE_NAME}"
@@ -1368,6 +1558,38 @@ display_plan() {
     
     echo
     echo "Legend: ✓ = already attached, + = will be attached"
+
+    # Named here rather than only in the summary: this is the one grant that reads the
+    # CONTENTS of a bucket, the bucket is frequently not one Frugal created, and this
+    # prompt is where the customer consents to it.
+    if [ -n "$CUR_BUCKET" ]; then
+        echo
+        print_warning "Additionally, in FrugalExtendedReadOnly:"
+        echo "  s3:GetObject, s3:ListBucket and s3:GetBucketLocation on s3://${CUR_BUCKET}"
+        echo "  This reads the Cost and Usage Report itself, and is what makes per-workload"
+        echo "  EKS cost attribution possible. It is scoped to that one bucket, never to *."
+        echo "  If the CUR shares a bucket with other data, move it to its own bucket first."
+        # The statement is written by create_extended_policy, which runs once per account.
+        # Describing it in the singular while it lands in N policies is the kind of gap a
+        # security reviewer finds later, in the artifact rather than on the screen.
+        if [[ ${#ADDITIONAL_ACCOUNTS[@]} -gt 0 ]]; then
+            echo
+            echo "  NOTE: this statement is written into the FrugalExtendedReadOnly policy of"
+            echo "  every account this run configures (${#ADDITIONAL_ACCOUNTS[@]} additional, plus the primary), not"
+            echo "  only the payer. It grants nothing on its own in an account whose principal"
+            echo "  the bucket policy does not also name, but it is real policy surface in each."
+        fi
+    else
+        local preserved
+        preserved=$(read_cur_grant_bucket) || preserved=""
+        if [ -n "$preserved" ]; then
+            echo
+            print_warning "An existing CUR bucket grant will be PRESERVED (not re-granted):"
+            echo "  s3:GetObject on s3://${preserved}, from an earlier --cur-bucket run."
+            echo "  Re-run with --cur-bucket <other> to point it elsewhere."
+        fi
+    fi
+
     echo
     read -p "Do you want to proceed with this setup? (y/N): " -n 1 -r
     echo
@@ -1425,6 +1647,16 @@ display_summary() {
     echo "  - CloudWatch Logs Insights (StartQuery/GetQueryResults/StopQuery) for Lambda memory analysis"
     echo "  - RDS Performance Insights metrics and dimension keys"
     echo "  - S3 GetEncryptionConfiguration for SSE-KMS bucket key cost analysis"
+    local cur_grant="$CUR_BUCKET"
+    if [ -z "$cur_grant" ]; then
+        cur_grant=$(read_cur_grant_bucket)
+    fi
+    if [ -n "$cur_grant" ]; then
+        echo "  - S3 GetObject, ListBucket and GetBucketLocation on s3://${cur_grant}"
+        echo "    for EKS per-workload cost attribution. This reads the Cost and Usage"
+        echo "    Report itself: split cost allocation data is delivered only inside that"
+        echo "    file, and no AWS API returns it."
+    fi
     
     # Show next steps
     echo
@@ -1797,6 +2029,63 @@ setup_single_account() {
     fi
 }
 
+# Chains into the sibling EKS audit, mirroring how frugal-gcp-setup.sh chains into
+# frugal-gke-setup.sh.
+#
+# WARN, never fail. This script runs under `set -euo pipefail` and reaches here only
+# AFTER the role and its access keys exist; a non-zero exit from the child would abort
+# before display_summary prints the credentials the customer came for. The child's audit
+# path is contracted to exit 0 on findings, and `|| true` is the second belt.
+#
+# --audit-only is passed explicitly and unconditionally: this is an onboarding run that
+# has just mutated IAM, and it must not also start installing billed telemetry agents on
+# the customer's clusters. Enabling Container Insights is a separate, deliberate decision
+# with its own per-cluster confirmation.
+run_eks_audit() {
+    if [ "$SKIP_EKS" = true ]; then
+        return 0
+    fi
+
+    local script_dir eks_script
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    eks_script="${script_dir}/frugal-eks-setup.sh"
+
+    echo
+    echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+
+    if [ ! -f "$eks_script" ]; then
+        print_warning "frugal-eks-setup.sh was not found next to this script. Skipping the EKS audit."
+        print_info "Run it yourself with: bash ${eks_script} --audit-only"
+        return 0
+    fi
+    if [ ! -x "$eks_script" ]; then
+        print_warning "Found ${eks_script} but it is not executable. Skipping the EKS audit."
+        print_info "Run it yourself with: bash ${eks_script} --audit-only"
+        return 0
+    fi
+
+    # Cheap probe in the session region only. A full multi-region sweep costs a
+    # list-clusters call per enabled region, which is not worth paying on an account
+    # that runs no EKS at all - and the child does its own sweep when it does run.
+    local probe_region probe
+    probe_region=$(aws configure get region 2>/dev/null || true)
+    [ -z "$probe_region" ] && probe_region="${AWS_REGION:-${AWS_DEFAULT_REGION:-us-east-1}}"
+    probe=$(aws eks list-clusters --region "$probe_region" --query 'clusters[]' --output text 2>/dev/null || echo "PROBE_FAILED")
+
+    # Only a clean "answered, and there are none" skips the audit. A probe that could not
+    # run at all still runs the audit: ViewOnlyAccess covers eks:ListClusters, but the
+    # customer may be running this as a principal that does not, and a silent skip there
+    # is exactly the invisible-cluster gap the audit exists to catch.
+    if [ -z "$probe" ]; then
+        print_info "No EKS clusters in ${probe_region} - skipping the EKS audit."
+        print_info "If you run EKS elsewhere, audit it with: bash ${eks_script} --audit-only"
+        return 0
+    fi
+
+    print_info "Auditing EKS Container Insights prerequisites..."
+    bash "$eks_script" --audit-only || true
+}
+
 # Main execution
 main() {
     if [ "$UNDO_MODE" = true ]; then
@@ -1841,6 +2130,10 @@ main() {
                 setup_single_account "$acc_id" false
             done
         fi
+
+        # Runs BEFORE display_summary so the credentials the customer needs are the last
+        # thing on screen, not buried above a page of cluster tables.
+        run_eks_audit
 
         display_summary
     fi
