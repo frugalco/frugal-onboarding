@@ -1,5 +1,16 @@
 # Changelog
 
+## [2026-11-30]
+
+### Added
+- GCP: harden required roles/permissions. The service account gets BigQuery Data Viewer on the billing-export dataset only, plus per-service viewer roles and small custom roles in place of the basic Viewer role. Re-running setup on an existing integration migrates it and removes the old roles once their replacements are in place. GCP setup now requires `jq`.
+- GCP: discover projects that run GKE from the detailed billing export (`--discover-gke-projects`, or a prompt at a terminal) and grant read-only access there too.
+- GCP: setup enables the Recommender API, which powers rightsizing, idle-resource and commitment recommendations.
+- AWS: setup checks whether Compute Optimizer and Cost Optimization Hub are enabled and prints the console steps when they are not.
+- AWS: activate EKS cost allocation tags without the Cost and Usage Report, with an optional tag backfill (`--tags-only`).
+- AWS: the extended policy can read load-balancer tags and queued Savings Plans.
+- Azure: setup assigns Monitoring Data Reader, so Frugal can query Azure Monitor managed Prometheus, and the FrugalExtendedReadOnly role can read Azure Monitor Logs.
+
 ## [2026-10-01]
 
 ### Added

@@ -10,6 +10,7 @@ The `frugal-azure-setup.sh` script automates the process of:
 - Configuring access to cost data via Azure Cost Management and Billing
 - Assigning the built-in `Reader` role to monitor resources across all Azure services
 - Extending the built-in roles with a custom `FrugalExtendedReadOnly` role for cost queries, Advisor, Log Analytics and metrics
+- Granting PromQL read access to Azure Monitor workspaces (managed Prometheus), so Frugal can break Azure Monitor Metrics costs down per metric
 - Repeating the role assignments across any number of subscriptions in the same Entra ID tenant
 
 ### How AWS concepts map to Azure
@@ -208,13 +209,30 @@ This creates the same app registration and service principal, but authenticates 
 
 **Note**: WIF mode is recommended for production use because no long-lived secret is stored anywhere.
 
+### Updating an existing setup
+
+When a new version of the script adds a role (for example `Monitoring Data Reader`), re-run it with the **same** arguments you used originally. In each subscription, missing roles are added and roles already held are skipped.
+
+- **WIF**: repeat `--wif <sa-email>:<subject-id>`. Running without `--wif` against a WIF app registration takes the client-secret path and adds a client secret to it.
+- **Client secret**: answer `N` to "Do you want to create a new client secret anyway?" to keep your current secret.
+
+Or grant just the missing role, once per subscription:
+
+```bash
+az role assignment create --assignee-object-id <sp-object-id> \
+  --assignee-principal-type ServicePrincipal \
+  --role "Monitoring Data Reader" --scope /subscriptions/<subscription-id>
+```
+
+`<sp-object-id>` is the service principal's object ID (`az ad sp show --id <client-id> --query id -o tsv`).
+
 ### Removing Resources
 
 ```bash
 ./frugal-azure-setup.sh <app-name> <subscription-id> --undo
 ```
 
-This removes the resources the script created: the six Frugal role assignments at subscription scope in every subscription visible to the signed-in identity (any state, including disabled), the custom role definition (if nothing else uses it - you are asked first), the federated identity credential, the app registration (which deletes its service principal and secrets), and the local credentials file. Role assignments the script did not create (other roles, or grants at management-group/resource-group scope) are listed but left in place, and you are asked for confirmation before any step that would orphan them. `--undo` refuses to act on an app registration that does not carry the `CreatedBy:frugal-azure-setup` ownership tag. If some subscriptions cannot be listed, the script says so and asks before deleting the app registration, since unlisted assignments would be left behind as orphaned "Unknown" identities.
+This removes the resources the script created: the seven Frugal role assignments at subscription scope in every subscription visible to the signed-in identity (any state, including disabled), the custom role definition (if nothing else uses it - you are asked first), the federated identity credential, the app registration (which deletes its service principal and secrets), and the local credentials file. Role assignments the script did not create (other roles, or grants at management-group/resource-group scope) are listed but left in place, and you are asked for confirmation before any step that would orphan them. `--undo` refuses to act on an app registration that does not carry the `CreatedBy:frugal-azure-setup` ownership tag. If some subscriptions cannot be listed, the script says so and asks before deleting the app registration, since unlisted assignments would be left behind as orphaned "Unknown" identities.
 
 Deleted app registrations remain recoverable for 30 days under **Entra ID → App registrations → Deleted applications**.
 
@@ -234,12 +252,13 @@ Deleted app registrations remain recoverable for 30 days under **Entra ID → Ap
 - 1 Custom role definition `FrugalExtendedReadOnly`
 
 **In each monitored subscription:**
-- 6 Role assignments:
+- 7 Role assignments:
   - `Reader` (built-in)
   - `Cost Management Reader` (built-in)
   - `Billing Reader` (built-in)
   - `Monitoring Reader` (built-in)
   - `Log Analytics Reader` (built-in)
+  - `Monitoring Data Reader` (built-in)
   - `FrugalExtendedReadOnly` (custom)
 - The subscription is added to the custom role's assignable scopes
 
@@ -248,7 +267,7 @@ Deleted app registrations remain recoverable for 30 days under **Entra ID → Ap
 **Resource Efficiency**:
 - If you have 30 subscriptions but only need to monitor 5, use `--additional-subscriptions` to specify only those 5
 - Use `--tenant-subscriptions all` only when monitoring most/all subscriptions
-- Azure limits each subscription to 4,000 role assignments; this script uses 6 per subscription
+- Azure limits each subscription to 4,000 role assignments; this script uses 7 per subscription
 
 ### 3. Assigns Read-Only Roles
 
@@ -259,9 +278,10 @@ Both authentication methods receive identical permissions:
 | `Reader` (built-in) | Read-only access to all resources: VMs, Storage, SQL, AKS, Functions, App Service, Azure OpenAI and every other resource provider (`*/read`) |
 | `Cost Management Reader` (built-in) | Cost and usage data, budgets, reservation recommendations, Advisor recommendations |
 | `Billing Reader` (built-in) | Billing information, invoices, billing periods and price sheets |
-| `Monitoring Reader` (built-in) | Azure Monitor metrics, alerts, diagnostic settings and Application Insights |
-| `Log Analytics Reader` (built-in) | KQL queries against Log Analytics workspaces (log samples, Functions memory analysis). **Disclosure**: this built-in role also includes `Microsoft.OperationalInsights/workspaces/jobs/export/action`, which can create workspace data-export/search jobs — see [Security Features](#security-features) |
-| `FrugalExtendedReadOnly` (custom) | Cost Management query/forecast actions, Advisor recommendation generation, Log Analytics query actions, metrics, SQL query performance and storage encryption configuration |
+| `Monitoring Reader` (built-in) | Azure Monitor metrics, alerts, diagnostic settings and Application Insights (Azure Monitor Logs cost attribution). **Disclosure**: this built-in role also includes `Microsoft.Support/*`, which can create and update support tickets — see [Security Features](#security-features) |
+| `Log Analytics Reader` (built-in) | KQL queries against Log Analytics workspaces (log samples, Functions memory analysis, `Usage` / `_BilledSize` queries for Azure Monitor Logs cost attribution). **Disclosure**: this built-in role also includes `Microsoft.Support/*` (create and update support tickets) and `Microsoft.OperationalInsights/workspaces/jobs/export/action`, which can create workspace data-export/search jobs — see [Security Features](#security-features) |
+| `Monitoring Data Reader` (built-in) | PromQL queries against Azure Monitor workspaces (managed Prometheus): metric names, labels and sample counts, used to break Azure Monitor Metrics costs down per metric. This is a data-plane read (`Microsoft.Monitor/accounts/data/metrics/read`); without it Frugal shows workspace totals only |
+| `FrugalExtendedReadOnly` (custom) | Cost Management query/forecast actions, Advisor recommendation generation, Log Analytics query actions, Azure Monitor Logs cost attribution reads (workspace/table/cluster inventory, diagnostic settings, alert rules, Application Insights), metrics, SQL query performance and storage encryption configuration |
 
 **Extended Permissions Details** - the custom role grants these actions (it has no `DataActions` and no `NotActions`):
 
@@ -269,13 +289,17 @@ Both authentication methods receive identical permissions:
 |------|---------|
 | Cost Management & Billing | `Microsoft.CostManagement/*/read`, `Microsoft.CostManagement/query/action`, `Microsoft.CostManagement/forecast/action`, `Microsoft.Consumption/*/read`, `Microsoft.Billing/*/read`, `Microsoft.Commerce/RateCard/read` |
 | Advisor (rightsizing) | `Microsoft.Advisor/recommendations/read`, `Microsoft.Advisor/generateRecommendations/action`, `Microsoft.Advisor/generateRecommendations/read` |
-| Log Analytics | `Microsoft.OperationalInsights/workspaces/read`, `Microsoft.OperationalInsights/workspaces/query/read`, `Microsoft.OperationalInsights/workspaces/analytics/query/action`, `Microsoft.OperationalInsights/workspaces/search/action` |
-| Azure Monitor | `Microsoft.Insights/metrics/read`, `Microsoft.Insights/metricDefinitions/read`, `Microsoft.Insights/logs/*/read`, `Microsoft.Insights/components/*/read` |
+| Log Analytics | `Microsoft.OperationalInsights/workspaces/read`, `Microsoft.OperationalInsights/workspaces/query/read`, `Microsoft.OperationalInsights/workspaces/analytics/query/action`, `Microsoft.OperationalInsights/workspaces/search/action`, `Microsoft.OperationalInsights/workspaces/tables/read`, `Microsoft.OperationalInsights/workspaces/query/*/read`, `Microsoft.OperationalInsights/clusters/read` |
+| Azure Monitor | `Microsoft.Insights/metrics/read`, `Microsoft.Insights/metricDefinitions/read`, `Microsoft.Insights/logs/*/read`, `Microsoft.Insights/diagnosticSettings/read`, `Microsoft.Insights/scheduledQueryRules/read`, `Microsoft.Insights/components/read`, `Microsoft.Insights/components/*/read` |
 | Azure SQL performance | `Microsoft.Sql/servers/databases/queryStore/read`, `Microsoft.Sql/servers/databases/topQueries/read` |
 | Storage encryption | `Microsoft.Storage/storageAccounts/read`, `Microsoft.Storage/storageAccounts/encryptionScopes/read` |
 | Pricing / SKUs | `Microsoft.Compute/skus/read` |
 
+The Log Analytics and Azure Monitor rows cover Azure Monitor Logs cost attribution: workspace, table and cluster inventory, `Usage` / `_BilledSize` KQL queries (per-table `workspaces/query/*/read`), diagnostic settings, scheduled query (alert) rules and Application Insights sampling. `Reader`, `Monitoring Reader` and `Log Analytics Reader` already grant these reads; the custom role names them too so it covers the logs plane on its own if you drop one of those built-in roles.
+
 Why a custom role is needed: the built-in `Reader` covers every `*/read` operation, but Azure models several read-only queries as **actions** (`.../query/action`, `.../forecast/action`, `.../generateRecommendations/action`, `.../search/action`) which `Reader` does not include. The custom role adds exactly those; it cannot create, modify or delete anything.
+
+**Updating an existing setup**: when Frugal adds actions to the custom role (for example the Azure Monitor Logs reads above), re-run the same command you used originally, including `--wif <sa-email>:<subject-id>` if you set up WIF (see [Updating an existing setup](#updating-an-existing-setup)). The script compares the full permission set of `FrugalExtendedReadOnly` and updates the role definition (actions and description) in place; existing role assignments and the app registration are left as they are. On a client-secret setup, answer `N` to the new-secret prompt to keep your current secret.
 
 ### 4. Authentication Methods
 
@@ -314,8 +338,9 @@ Why a custom role is needed: the built-in `Reader` covers every `*/read` operati
 
 ## Security Features
 
-- **Read-only access**: Only reader roles and read-only query actions are granted, with one disclosed exception: the built-in `Log Analytics Reader` role includes `Microsoft.OperationalInsights/workspaces/jobs/export/action`, which can create workspace data-export/search jobs. This exposes no data beyond what the role can already query, and Frugal does not use it — but it is an action, not a read. If your policy forbids it, skip the built-in role and instead create a custom role with only the four Log Analytics actions listed in the `FrugalExtendedReadOnly` table below (the script's `READONLY_ROLES_WITH_DESC` array is the place to remove `Log Analytics Reader`)
-- **No data modification**: The assigned roles grant no create/update/delete rights on resources (see the single disclosed exception above)
+- **Read-only access**: Only reader roles and read-only query actions are granted, with two disclosed exceptions: the built-in `Monitoring Reader` and `Log Analytics Reader` roles both include `Microsoft.Support/*`, which can create and update Azure support tickets, and `Log Analytics Reader` also includes `Microsoft.OperationalInsights/workspaces/jobs/export/action`, which can create workspace data-export/search jobs. Neither exposes data beyond what the roles can already read, and Frugal uses neither — but they are actions, not reads. `Microsoft.Support/*` ships with both built-in roles and cannot be dropped without dropping the role itself. If your policy forbids the export action, remove `Log Analytics Reader` from the script's `READONLY_ROLES_WITH_DESC` array (or, for [manual setup](#4-assign-all-seven-roles-in-each-subscription), drop it from the step 4 loop): `FrugalExtendedReadOnly` already carries the Log Analytics query actions and the Azure Monitor Logs reads (tables, per-table queries, clusters, diagnostic settings, alert rules, Application Insights components) listed in the [Extended Permissions Details](#3-assigns-read-only-roles) table, so log cost attribution keeps working without it. Removing it from the array only stops new assignments: re-running setup never removes roles, so on an existing install also delete the assignment in each subscription: `az role assignment delete --assignee <client-id> --role "Log Analytics Reader" --scope /subscriptions/<subscription-id>`. After the array edit, `--undo` also no longer treats a remaining `Log Analytics Reader` assignment as created by the script: it lists it as left in place and asks before deleting the app registration, so delete it with the command above before running `--undo`
+- **Metric data-plane read**: The built-in `Monitoring Data Reader` role lets Frugal read metric values and labels in every Azure Monitor workspace (managed Prometheus) in the subscription. It is a read-only data action (`Microsoft.Monitor/accounts/data/metrics/read`) with no actions, so it cannot change any workspace, rule or setting
+- **No data modification**: The assigned roles grant no create/update/delete rights on resources (see the two disclosed exceptions above)
 - **Temporary credentials with WIF**: Eliminates long-lived credential risks
 - **Secure credential handling**: Client secrets (if used) are saved with restricted file permissions (600). The secret is displayed once, in the final summary, for pasting into Frugal — treat your terminal scrollback accordingly. It is never shown in the plan output
 - **Confirmation prompts**: Shows all changes before applying them
@@ -414,7 +439,7 @@ Save the following as `frugal-extended-readonly.json`, adding one `/subscription
 ```json
 {
   "Name": "FrugalExtendedReadOnly",
-  "Description": "Extended read-only permissions for Frugal: Cost Management query/forecast, billing and price data, Advisor recommendations, Log Analytics queries, Azure Monitor metrics, SQL query performance and storage encryption configuration",
+  "Description": "Extended read-only permissions for Frugal: Cost Management query/forecast, billing and price data, Advisor recommendations, Log Analytics queries, Azure Monitor Logs cost attribution (workspace, table and cluster inventory, diagnostic settings, alert rules, Application Insights sampling), Azure Monitor metrics, SQL query performance and storage encryption configuration",
   "Actions": [
     "Microsoft.CostManagement/*/read",
     "Microsoft.CostManagement/query/action",
@@ -429,9 +454,15 @@ Save the following as `frugal-extended-readonly.json`, adding one `/subscription
     "Microsoft.OperationalInsights/workspaces/query/read",
     "Microsoft.OperationalInsights/workspaces/analytics/query/action",
     "Microsoft.OperationalInsights/workspaces/search/action",
+    "Microsoft.OperationalInsights/workspaces/tables/read",
+    "Microsoft.OperationalInsights/workspaces/query/*/read",
+    "Microsoft.OperationalInsights/clusters/read",
     "Microsoft.Insights/metrics/read",
     "Microsoft.Insights/metricDefinitions/read",
     "Microsoft.Insights/logs/*/read",
+    "Microsoft.Insights/diagnosticSettings/read",
+    "Microsoft.Insights/scheduledQueryRules/read",
+    "Microsoft.Insights/components/read",
     "Microsoft.Insights/components/*/read",
     "Microsoft.Sql/servers/databases/queryStore/read",
     "Microsoft.Sql/servers/databases/topQueries/read",
@@ -452,13 +483,14 @@ Save the following as `frugal-extended-readonly.json`, adding one `/subscription
 az role definition create --role-definition @frugal-extended-readonly.json
 ```
 
-### 4. Assign all six roles in each subscription
+### 4. Assign all seven roles in each subscription
 
 ```bash
 SP_OBJECT_ID=$(az ad sp show --id <client-id> --query id -o tsv)
 
 for role in "Reader" "Cost Management Reader" "Billing Reader" \
-            "Monitoring Reader" "Log Analytics Reader" "FrugalExtendedReadOnly"; do
+            "Monitoring Reader" "Log Analytics Reader" "Monitoring Data Reader" \
+            "FrugalExtendedReadOnly"; do
   az role assignment create \
     --assignee-object-id "$SP_OBJECT_ID" \
     --assignee-principal-type ServicePrincipal \
@@ -468,6 +500,8 @@ done
 ```
 
 Repeat the loop for every subscription. Each subscription must also appear in the custom role's `AssignableScopes` (step 3) before `FrugalExtendedReadOnly` can be assigned there.
+
+If your policy forbids the `Log Analytics Reader` export action (see [Security Features](#security-features)), drop `"Log Analytics Reader"` from the loop and assign the remaining six roles: `FrugalExtendedReadOnly` already covers log cost attribution without it.
 
 ### 5. Optional: EA/MCA invoice-level data
 
@@ -527,6 +561,13 @@ If cost data isn't accessible:
 - Verify the `FrugalExtendedReadOnly` role was created and assigned (`az role assignment list --assignee <client-id> --all`)
 - Cost data for new subscriptions or new resources can take 8-24 hours to appear
 - Invoice-level (billing account) data requires a billing role granted in the portal - see the multi-subscription note above
+
+### Azure Monitor Metrics shows workspace totals but no per-metric costs
+
+Frugal breaks managed Prometheus costs down per metric by querying each Azure Monitor workspace with PromQL. If it shows only workspace totals:
+- **Role missing**: the service principal needs `Monitoring Data Reader` in the subscription. Setups created before this role was added do not have it - see [Updating an existing setup](#updating-an-existing-setup)
+- **Role granted at the wrong scope**: a grant on a single workspace or resource group works for queries, but Frugal's permission check needs the role at subscription scope (or a management group above it) and reports it as missing otherwise
+- **Public query access disabled**: an Azure Monitor workspace that only accepts queries over a private link refuses Frugal's queries regardless of roles. This is a network setting on the workspace, not a role assignment
 
 ### Client Secret Issues
 

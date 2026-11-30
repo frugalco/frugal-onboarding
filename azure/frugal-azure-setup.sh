@@ -288,12 +288,19 @@ READONLY_ROLES_WITH_DESC=(
     "Cost Management Reader|Read-only access to cost/usage data, budgets and reservation recommendations"
     # Billing: invoices, billing periods, price sheets
     "Billing Reader|Read-only access to billing information, invoices and price sheets"
-    # Azure Monitor: metrics, alerts, diagnostic settings, Application Insights
-    "Monitoring Reader|Read-only access to Azure Monitor metrics, alerts and Application Insights"
-    # Log Analytics: KQL queries against workspaces (log samples, Functions memory analysis).
+    # Azure Monitor: metrics, alerts, diagnostic settings, Application Insights.
+    # NOTE: the built-in role also carries Microsoft.Support/* (create/update support
+    # tickets) — disclosed here and in the README's Security Features section.
+    "Monitoring Reader|Azure Monitor metrics, alerts, diag settings, App Insights (+ support tickets)"
+    # Log Analytics: KQL queries against workspaces (log samples, Functions memory analysis,
+    # Azure Monitor Logs cost attribution via Usage / _BilledSize).
     # NOTE: the built-in role also carries workspaces/jobs/export/action (workspace data
-    # export) — disclosed here and in the README's Security Features section.
-    "Log Analytics Reader|KQL queries on Log Analytics workspaces (also grants workspace export jobs)"
+    # export) and Microsoft.Support/* (create/update support tickets) — disclosed here
+    # and in the README's Security Features section.
+    "Log Analytics Reader|KQL, Usage / _BilledSize log costs (also grants export jobs and support tickets)"
+    # Azure Monitor workspaces (managed Prometheus): PromQL reads for the per-metric cost
+    # breakdown. Data-plane role (Microsoft.Monitor/accounts/data/metrics/read).
+    "Monitoring Data Reader|PromQL reads on Azure Monitor workspaces (managed Prometheus per-metric costs)"
 )
 
 # Extract just the role names for easy access
@@ -1137,9 +1144,15 @@ extended_role_actions_json() {
   "Microsoft.OperationalInsights/workspaces/query/read",
   "Microsoft.OperationalInsights/workspaces/analytics/query/action",
   "Microsoft.OperationalInsights/workspaces/search/action",
+  "Microsoft.OperationalInsights/workspaces/tables/read",
+  "Microsoft.OperationalInsights/workspaces/query/*/read",
+  "Microsoft.OperationalInsights/clusters/read",
   "Microsoft.Insights/metrics/read",
   "Microsoft.Insights/metricDefinitions/read",
   "Microsoft.Insights/logs/*/read",
+  "Microsoft.Insights/diagnosticSettings/read",
+  "Microsoft.Insights/scheduledQueryRules/read",
+  "Microsoft.Insights/components/read",
   "Microsoft.Insights/components/*/read",
   "Microsoft.Sql/servers/databases/queryStore/read",
   "Microsoft.Sql/servers/databases/topQueries/read",
@@ -1150,7 +1163,7 @@ extended_role_actions_json() {
 EOF
 }
 
-EXTENDED_ROLE_DESCRIPTION="Extended read-only permissions for Frugal: Cost Management query/forecast, billing and price data, Advisor recommendations, Log Analytics queries, Azure Monitor metrics, SQL query performance and storage encryption configuration"
+EXTENDED_ROLE_DESCRIPTION="Extended read-only permissions for Frugal: Cost Management query/forecast, billing and price data, Advisor recommendations, Log Analytics queries, Azure Monitor Logs cost attribution (workspace, table and cluster inventory, diagnostic settings, alert rules, Application Insights sampling), Azure Monitor metrics, SQL query performance and storage encryption configuration"
 
 # Function to find the custom role definition (tenant-wide, but only visible from a subscription
 # in its assignable scopes). Searches the last known location and the primary subscription first,
@@ -1556,6 +1569,8 @@ display_summary() {
     echo "  - Billing, consumption and price sheet data"
     echo "  - Advisor cost/rightsizing recommendations (including on-demand generation)"
     echo "  - Log Analytics KQL queries for downloading log samples and Functions memory analysis"
+    echo "  - Azure Monitor Logs cost attribution: workspace, table and cluster inventory, Usage / _BilledSize"
+    echo "    queries, diagnostic settings, scheduled query (alert) rules and Application Insights sampling"
     echo "  - Azure Monitor metrics and Application Insights data"
     echo "  - Azure SQL Query Store / top queries for database performance insights"
     echo "  - Storage account encryption configuration for encryption cost analysis"
@@ -1923,7 +1938,7 @@ undo_main() {
     # and a partial listing is flagged instead of masquerading as "no assignments"
     UNDO_ASSIGNMENTS_JSON=$(list_all_sp_role_assignments) || UNDO_ASSIGNMENTS_COMPLETE=false
 
-    # Partition into assignments this script owns (one of the six Frugal roles assigned at
+    # Partition into assignments this script owns (one of the seven Frugal roles assigned at
     # an exact subscription scope) and everything else. Only owned assignments are removed;
     # inherited management-group grants and separately managed roles are never touched.
     local roles_json

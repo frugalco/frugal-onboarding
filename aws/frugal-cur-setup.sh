@@ -72,6 +72,16 @@ REQUIRED_TIME_UNIT="HOURLY"
 # becomes a CUR column.
 EKS_TAG_KEYS="aws:eks:cluster-name aws:eks:namespace aws:eks:node aws:eks:workload-name aws:eks:workload-type aws:eks:deployment"
 
+# Karpenter stamps this UserDefined tag on every EC2 instance and EBS volume it
+# launches. Activating it (cost allocation, not --enable's CUR/tags-only scope) gives
+# Frugal a bill-measured EKS trend on estates that skip the CUR entirely: Frugal maps
+# the nodepool names to their clusters.
+KARPENTER_NODEPOOL_TAG="karpenter.sh/nodepool"
+
+# How far back a cost allocation tag backfill can reach. AWS's own limit; see
+# https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/cost-allocation-backfill.html
+BACKFILL_MONTHS_BACK=12
+
 # Sids this script owns in the bucket policy. Named so --undo can remove exactly what
 # was added without touching statements the customer wrote.
 SID_BILLING_WRITE="FrugalCurBillingReportsWrite"
@@ -92,6 +102,7 @@ AUDIT_ONLY=true
 ENABLE_MODE=false
 UNDO_MODE=false
 ASSUME_YES=false
+TAGS_ONLY=false
 
 ACCOUNT_ID=""
 PAYER_ACCOUNT_ID=""
@@ -102,6 +113,9 @@ FOUND_REPORT_JSON=""
 # when this script created it. The only thing that makes deleting it safe.
 REPORT_ADOPTED=false
 REPORT_ISSUES=()
+# The aws:eks:* keys the audit saw as Active. --tags-only --undo deactivates only these,
+# so a key that is inactive or not yet generated is never sent.
+EKS_TAGS_ACTIVE=()
 # "key|state|detail" for the audit table
 AUDIT_ROWS=()
 
@@ -125,10 +139,16 @@ show_usage() {
     echo "  --audit-only             Audit and stop; never prompts, never changes anything (default)"
     echo "  --enable                 Create or repair the CUR, activate the tags, grant access"
     echo "  --undo                   Remove what this script created; explain what it cannot undo"
+    echo "  --tags-only              Scope modifier, combines with --audit-only/--enable/--undo:"
+    echo "                           skip the bucket/CUR steps entirely and touch only the cost"
+    echo "                           allocation tags (aws:eks:* and karpenter.sh/nodepool). With"
+    echo "                           --undo, deactivates the active aws:eks:* tags - including"
+    echo "                           ones active before Frugal - and leaves karpenter.sh/nodepool."
     echo "  --yes                    Non-interactive; requires --enable or --undo"
     echo "  -h, --help               Show this help"
     echo ""
-    echo "  --audit-only, --enable and --undo are mutually exclusive."
+    echo "  --audit-only, --enable and --undo are mutually exclusive. --tags-only combines with"
+    echo "  any one of them."
     echo ""
     echo "Examples:"
     echo "  What is configured today, and how big is the report? (default)"
@@ -140,12 +160,17 @@ show_usage() {
     echo "  Audit including a row count (downloads the report):"
     echo "    $0 --audit-only --count-rows"
     echo ""
+    echo "  Activate the EKS cost allocation tags without a CUR - no bucket, no report:"
+    echo "    $0 --tags-only --enable"
+    echo ""
     echo "RUN THIS IN THE PAYER ACCOUNT. Split cost allocation data is configured on the"
     echo "organization's management account and the CUR is delivered there; running it in a"
     echo "member account does nothing. The script checks and refuses."
     echo ""
-    echo "Enabling takes UP TO 24 HOURS and has NO BACKFILL. Do it on day one of"
-    echo "onboarding, not on analysis day. See aws/EKS_PREREQUISITES.md."
+    echo "Split cost allocation data has NO BACKFILL and enabling takes UP TO 24 HOURS; do it"
+    echo "on day one of onboarding, not on analysis day. The cost allocation TAGS are"
+    echo "different: AWS can backfill their current activation status up to 12 months after"
+    echo "the fact (--enable offers this). See aws/EKS_PREREQUISITES.md."
 }
 
 # ─── Argument parsing ─────────────────────────────────────────────────────────
@@ -229,6 +254,12 @@ parse_arguments() {
                 UNDO_MODE=true
                 AUDIT_ONLY=false
                 mode_flags=$((mode_flags + 1))
+                shift
+                ;;
+            --tags-only)
+                # A scope modifier, not a mode: it narrows whichever of --audit-only /
+                # --enable / --undo is in effect, so it must not count toward mode_flags.
+                TAGS_ONLY=true
                 shift
                 ;;
             --yes)
@@ -579,6 +610,7 @@ audit_cost_allocation_tags() {
 
     if [ "${rc}" -ne 0 ]; then
         record_check "aws:eks:* cost allocation tags" "unknown" "ce:ListCostAllocationTags denied"
+        has_issue "tags-unknown" || REPORT_ISSUES+=("tags-unknown")
         return 0
     fi
 
@@ -588,7 +620,7 @@ audit_cost_allocation_tags() {
         status=$(echo "${output}" | jq -r --arg k "${key}" \
             '(.CostAllocationTags[] | select(.TagKey == $k) | .Status) // "ABSENT"')
         case "${status}" in
-            Active) active=$((active + 1)) ;;
+            Active) active=$((active + 1)); EKS_TAGS_ACTIVE+=("${key}") ;;
             ABSENT) absent="${absent}${key#aws:eks:} " ;;
             *)      inactive="${inactive}${key#aws:eks:} " ;;
         esac
@@ -606,6 +638,38 @@ audit_cost_allocation_tags() {
     [ -n "${absent}" ] && detail="${detail}; not yet generated: ${absent% }"
     record_check "aws:eks:* cost allocation tags" "missing" "${detail}"
     REPORT_ISSUES+=("tags-inactive")
+}
+
+# Only Karpenter v1+ estates carry this tag, and it is UserDefined, not AWS-generated -
+# a separate ce:ListCostAllocationTags call with --type UserDefined. Present-but-inactive
+# is the interesting case: activating it is what lets a bill-measured EKS trend exist on
+# an account that never ran the CUR half of this script at all.
+audit_karpenter_nodepool_tag() {
+    local output rc=0
+    output=$(aws ce list-cost-allocation-tags --type UserDefined --output json 2>&1) || rc=$?
+
+    if [ "${rc}" -ne 0 ]; then
+        record_check "${KARPENTER_NODEPOOL_TAG} tag" "unknown" "ce:ListCostAllocationTags denied"
+        has_issue "tags-unknown" || REPORT_ISSUES+=("tags-unknown")
+        return 0
+    fi
+
+    local status
+    status=$(echo "${output}" | jq -r --arg k "${KARPENTER_NODEPOOL_TAG}" \
+        '(.CostAllocationTags[] | select(.TagKey == $k) | .Status) // "ABSENT"')
+
+    case "${status}" in
+        Active)
+            record_check "${KARPENTER_NODEPOOL_TAG} tag" "ok" "activated - gives EKS a bill-measured trend without aws:eks:cluster-name (Karpenter v1, pool names unique per cluster)"
+            ;;
+        ABSENT)
+            record_check "${KARPENTER_NODEPOOL_TAG} tag" "unknown" "not seen on any resource - not a Karpenter estate, or too new to appear"
+            ;;
+        *)
+            record_check "${KARPENTER_NODEPOOL_TAG} tag" "missing" "present but inactive - activating it gives EKS a bill-measured trend (Karpenter v1, pool names unique per cluster)"
+            REPORT_ISSUES+=("karpenter-tag-inactive")
+            ;;
+    esac
 }
 
 # ─── Phase 4: bucket access ───────────────────────────────────────────────────
@@ -750,6 +814,20 @@ print_no_backfill_warning() {
     echo "  nothing. Do it on day one of onboarding."
 }
 
+# Cost allocation tags are the one prerequisite on this page that AWS CAN backfill -
+# SCAD and Container Insights cannot. Kept separate from print_no_backfill_warning so
+# neither note reads as contradicting the other.
+print_tag_backfill_note() {
+    echo
+    print_info "Cost allocation tags CAN be backfilled, up to ${BACKFILL_MONTHS_BACK} months."
+    echo "  Unlike SCAD and Container Insights, AWS can retroactively apply a tag's CURRENT"
+    echo "  activation status to past months: aws ce start-cost-allocation-tag-backfill"
+    echo "  --backfill-from <first of a month>. One request per 24 hours, none while another"
+    echo "  is in progress, and it only recovers cost where the tag was actually on the"
+    echo "  resource at the time. --enable offers this automatically after activation."
+    echo "  https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/cost-allocation-backfill.html"
+}
+
 print_utilization_pointer() {
     echo
     print_info "=== The other half: utilization ==="
@@ -798,6 +876,13 @@ print_remediation() {
         done
     fi
 
+    if has_issue "karpenter-tag-inactive"; then
+        echo
+        echo "To activate the ${KARPENTER_NODEPOOL_TAG} cost allocation tag manually:"
+        echo "  aws ce update-cost-allocation-tags-status --cost-allocation-tags-status \\"
+        echo "    TagKey=${KARPENTER_NODEPOOL_TAG},Status=Active"
+    fi
+
     if has_issue "no-frugal-read" && [ -n "${FRUGAL_ROLE_ARN}" ]; then
         echo
         echo "To grant Frugal read access, BOTH sides are needed:"
@@ -821,13 +906,19 @@ display_summary() {
     echo
     print_info "=== EKS cost attribution summary ==="
 
-    if has_issue "preference-off" || has_issue "needs-create" || has_issue "needs-repair"; then
-        print_preference_instructions
+    if [ "${TAGS_ONLY}" != true ]; then
+        if has_issue "preference-off" || has_issue "needs-create" || has_issue "needs-repair"; then
+            print_preference_instructions
+        fi
+        print_no_backfill_warning
     fi
 
-    print_no_backfill_warning
+    print_tag_backfill_note
     print_remediation
-    print_utilization_pointer
+
+    if [ "${TAGS_ONLY}" != true ]; then
+        print_utilization_pointer
+    fi
 
     echo
     echo "See aws/EKS_PREREQUISITES.md for what each prerequisite unlocks."
@@ -978,14 +1069,21 @@ put_report_definition() {
 }
 
 activate_tags() {
-    has_issue "tags-inactive" || return 0
+    has_issue "tags-inactive" || has_issue "karpenter-tag-inactive" || return 0
 
-    local statuses=() key
-    for key in ${EKS_TAG_KEYS}; do
-        statuses+=("TagKey=${key},Status=Active")
-    done
+    local statuses=() key what
+    if has_issue "tags-inactive"; then
+        for key in ${EKS_TAG_KEYS}; do
+            statuses+=("TagKey=${key},Status=Active")
+        done
+        what="the six aws:eks:*"
+    fi
+    if has_issue "karpenter-tag-inactive"; then
+        statuses+=("TagKey=${KARPENTER_NODEPOOL_TAG},Status=Active")
+        what="${what:+${what} and }${KARPENTER_NODEPOOL_TAG}"
+    fi
 
-    print_info "Activating the six aws:eks:* cost allocation tags..."
+    print_info "Activating ${what} cost allocation tag(s)..."
     local output rc=0
     output=$(aws ce update-cost-allocation-tags-status \
         --cost-allocation-tags-status "${statuses[@]}" --output json 2>&1) || rc=$?
@@ -997,16 +1095,110 @@ activate_tags() {
 
     # A tag AWS has never generated cannot be activated, and the API reports that per
     # tag rather than failing. Surfacing it prevents a false "all done".
-    local errors
+    local errors failed
     errors=$(echo "${output}" | jq -r '(.Errors // [])[] | "  \(.TagKey): \(.Message)"')
-    if [ -n "${errors}" ]; then
+    failed=$(echo "${output}" | jq -r '(.Errors // []) | length')
+    if [ "${failed:-0}" -ge "${#statuses[@]}" ]; then
+        # Nothing was activated, so there is nothing to call done or to backfill.
+        print_error "None of the tags could be activated:"
+        echo "${errors}"
+        echo "  A tag AWS has never seen on any resource cannot be activated yet. Re-run"
+        echo "  this script once EKS workloads have been running for a day."
+        return 1
+    elif [ -n "${errors}" ]; then
         print_warning "Some tags could not be activated:"
         echo "${errors}"
         echo "  A tag AWS has never seen on any resource cannot be activated yet. Re-run"
         echo "  this script once EKS workloads have been running for a day."
     else
-        print_info "All six tags activated."
+        print_info "Tags activated."
     fi
+    return 0
+}
+
+# ─── Cost allocation tag backfill ─────────────────────────────────────────────
+
+# `date` itself is the portability boundary: GNU accepts "-d <relative>", BSD/macOS
+# accepts "-v-Nm" and rejects -d outright. Probing -v-1d is cheap and avoids a uname
+# check that would drift from what actually matters (which flags this date binary takes).
+#
+# AWS counts the current month as one of the twelve: its own example backfills from
+# January when requesting in December. So the start is BACKFILL_MONTHS_BACK - 1 months
+# before the current month; subtracting a full twelve is rejected as too far back.
+# Both branches step from the 1st, so month-end rollover (e.g. Oct 31 - 11 months =
+# "Nov 31") can never shift the result into the wrong month.
+backfill_from_date() {
+    local offset=$((BACKFILL_MONTHS_BACK - 1))
+    if date -v-1d >/dev/null 2>&1; then
+        date -v1d -v-"${offset}"m +%Y-%m-01T00:00:00Z
+    else
+        date -d "$(date +%Y-%m-01) -${offset} months" +%Y-%m-01T00:00:00Z
+    fi
+}
+
+# A new request while one is PROCESSING is rejected by AWS anyway, but checking first
+# turns that into a clean skip instead of a confusing failed call after the confirm
+# prompt already promised to make one.
+backfill_in_progress() {
+    local output rc=0
+    output=$(aws ce list-cost-allocation-tag-backfill-history --output json 2>&1) || rc=$?
+
+    if [ "${rc}" -ne 0 ]; then
+        print_warning "Could not check backfill history: ${output}"
+        print_warning "Proceeding without that check - a request while one is already running is denied by AWS."
+        return 1
+    fi
+
+    local processing
+    processing=$(echo "${output}" | jq -r '[(.BackfillRequests // [])[] | select(.BackfillStatus == "PROCESSING")] | length')
+    [ "${processing}" -gt 0 ]
+}
+
+offer_backfill() {
+    echo
+    print_info "=== Cost allocation tag backfill ==="
+    echo
+    echo "  AWS can backfill the CURRENT activation status of your cost allocation tags up"
+    echo "  to ${BACKFILL_MONTHS_BACK} months back. This re-applies the status of ALL active tags across that"
+    echo "  history, not only the ones this run just activated - if another tag was recently"
+    echo "  deactivated, backfilling also removes it from the historical data."
+    echo
+    echo "  One request per 24 hours, and none while another is already in progress. It only"
+    echo "  recovers cost where the tag was actually on the resource at the time. Cost"
+    echo "  Explorer, the CUR and Data Exports refresh within about 24 hours of the backfill"
+    echo "  succeeding."
+
+    if backfill_in_progress; then
+        print_info "A backfill is already PROCESSING - skipping the offer."
+        return 0
+    fi
+
+    local backfill_from
+    backfill_from=$(backfill_from_date)
+    echo
+    echo "  Backfill from: ${backfill_from}"
+
+    if [ "${ASSUME_YES}" != true ]; then
+        echo
+        if ! confirm "Request a ${BACKFILL_MONTHS_BACK}-month tag backfill now? (y/N): "; then
+            print_info "Skipping the backfill. Re-run with --enable to request it later."
+            return 0
+        fi
+    fi
+
+    print_info "Requesting a cost allocation tag backfill from ${backfill_from}..."
+    local output rc=0
+    output=$(aws ce start-cost-allocation-tag-backfill --backfill-from "${backfill_from}" --output json 2>&1) || rc=$?
+
+    if [ "${rc}" -ne 0 ]; then
+        # Activation already succeeded; a denied or rate-limited backfill call does not
+        # undo that, so it stays a warning rather than failing the whole --enable run.
+        print_warning "Backfill request failed - activation already succeeded, so this is not fatal:"
+        print_warning "  ${output}"
+        return 0
+    fi
+
+    print_info "Backfill requested. Cost Explorer, the CUR and Data Exports refresh within about 24 hours."
     return 0
 }
 
@@ -1015,8 +1207,9 @@ enable_main() {
     # whether a report exists, so BUCKET_NAME is still the default and needs-create was
     # never recorded: --enable would create an empty bucket and a policy for a report it
     # will not make, then print "the first delivery can take up to 24 hours" having done
-    # nothing that leads to one.
-    if has_issue "cannot-read"; then
+    # nothing that leads to one. Irrelevant under --tags-only, which never reads the
+    # report definition in the first place.
+    if [ "${TAGS_ONLY}" != true ] && has_issue "cannot-read"; then
         echo
         print_error "cur:DescribeReportDefinitions is denied, so the existing CUR setup could not be read."
         echo
@@ -1029,22 +1222,45 @@ enable_main() {
         return 1
     fi
 
-    print_why_scad
+    # Without the list call the audit cannot tell inactive from active, records no
+    # tags-inactive, and activate_tags would skip the update. Under --tags-only that is
+    # the whole run, so it would end in "Done" having activated nothing.
+    if has_issue "tags-unknown"; then
+        echo
+        if [ "${TAGS_ONLY}" = true ]; then
+            print_error "ce:ListCostAllocationTags is denied, so the tags' status could not be read. Nothing was activated."
+            echo
+            echo "  Grant ce:ListCostAllocationTags (alongside ce:UpdateCostAllocationTagsStatus)"
+            echo "  to this caller and re-run."
+            return 1
+        fi
+        print_warning "ce:ListCostAllocationTags is denied, so this run will NOT activate any cost"
+        print_warning "allocation tags. Grant it and re-run with --tags-only --enable."
+    fi
+
+    [ "${TAGS_ONLY}" != true ] && print_why_scad
     echo
     print_info "=== What --enable will do ==="
     echo
-    has_issue "no-bucket" && echo "  - create s3://${BUCKET_NAME} (public access blocked, SSE-S3)"
-    echo "  - add a bucket policy statement letting ${BILLING_REPORTS_SERVICE} write the report"
-    [ -n "${FRUGAL_ROLE_ARN}" ] && echo "  - add a bucket policy statement letting ${FRUGAL_ROLE_ARN} read it"
-    has_issue "needs-create" && echo "  - create the CUR '${REPORT_NAME}' with SCAD + RESOURCES, HOURLY"
-    has_issue "needs-repair" && echo "  - modify the CUR '${REPORT_NAME}' to add what it is missing"
+    if [ "${TAGS_ONLY}" != true ]; then
+        has_issue "no-bucket" && echo "  - create s3://${BUCKET_NAME} (public access blocked, SSE-S3)"
+        echo "  - add a bucket policy statement letting ${BILLING_REPORTS_SERVICE} write the report"
+        [ -n "${FRUGAL_ROLE_ARN}" ] && echo "  - add a bucket policy statement letting ${FRUGAL_ROLE_ARN} read it"
+        has_issue "needs-create" && echo "  - create the CUR '${REPORT_NAME}' with SCAD + RESOURCES, HOURLY"
+        has_issue "needs-repair" && echo "  - modify the CUR '${REPORT_NAME}' to add what it is missing"
+    fi
     has_issue "tags-inactive" && echo "  - activate the six aws:eks:* cost allocation tags"
+    has_issue "karpenter-tag-inactive" && echo "  - activate the ${KARPENTER_NODEPOOL_TAG} cost allocation tag"
+    echo "  - offer a ${BACKFILL_MONTHS_BACK}-month cost allocation tag backfill once activation succeeds"
     echo
-    echo "  Existing bucket policy statements are preserved: this script only replaces its"
-    echo "  own two Sids (${SID_BILLING_WRITE}, ${SID_FRUGAL_READ})."
-    echo
-    echo "  It CANNOT enable the split cost allocation preference itself - that is"
-    echo "  console-only. See the instructions printed in the summary."
+
+    if [ "${TAGS_ONLY}" != true ]; then
+        echo "  Existing bucket policy statements are preserved: this script only replaces its"
+        echo "  own two Sids (${SID_BILLING_WRITE}, ${SID_FRUGAL_READ})."
+        echo
+        echo "  It CANNOT enable the split cost allocation preference itself - that is"
+        echo "  console-only. See the instructions printed in the summary."
+    fi
 
     if [ "${ASSUME_YES}" != true ]; then
         echo
@@ -1056,15 +1272,22 @@ enable_main() {
     fi
 
     local rc=0
-    create_bucket_if_missing || rc=1
-    apply_bucket_policy || rc=1
-    put_report_definition || rc=1
+    if [ "${TAGS_ONLY}" != true ]; then
+        create_bucket_if_missing || rc=1
+        apply_bucket_policy || rc=1
+        put_report_definition || rc=1
+    fi
     activate_tags || rc=1
 
     if [ "${rc}" -eq 0 ]; then
         echo
-        print_info "Done. The first delivery carrying these settings can take up to 24 hours."
-        print_info "Re-run with --audit-only tomorrow to confirm splitLineItem/* columns arrived."
+        if [ "${TAGS_ONLY}" != true ]; then
+            print_info "Done. The first delivery carrying these settings can take up to 24 hours."
+            print_info "Re-run with --audit-only tomorrow to confirm splitLineItem/* columns arrived."
+        else
+            print_info "Done. Cost Explorer reflects activated tags within about 24 hours."
+        fi
+        offer_backfill
     fi
     return "${rc}"
 }
@@ -1098,7 +1321,91 @@ print_undo_caveats() {
     echo "    # and turn the preference off in the Billing console"
 }
 
+# Deliberately narrower than the caveats above: a normal --undo leaves the aws:eks:*
+# tags active because other reports may depend on them. --tags-only --undo is the one
+# path that touched only the tags in the first place, so undoing it means reversing
+# exactly that - deactivating them - rather than leaving them the way the general undo
+# does. The script records nothing about which tags it activated, so it cannot tell a
+# Frugal activation from one that predates it; undo_tags_only_main says so before the
+# prompt. Only keys the audit saw as Active are sent.
+deactivate_tags() {
+    local statuses=() key
+    for key in "${EKS_TAGS_ACTIVE[@]:-}"; do
+        [ -n "${key}" ] && statuses+=("TagKey=${key},Status=Inactive")
+    done
+
+    if [ "${#statuses[@]}" -eq 0 ]; then
+        print_info "No aws:eks:* cost allocation tag is active - nothing to deactivate."
+        return 0
+    fi
+
+    print_info "Deactivating ${#statuses[@]} active aws:eks:* cost allocation tag(s)..."
+    local output rc=0
+    output=$(aws ce update-cost-allocation-tags-status \
+        --cost-allocation-tags-status "${statuses[@]}" --output json 2>&1) || rc=$?
+
+    if [ "${rc}" -ne 0 ]; then
+        print_error "Failed to deactivate the tags: ${output}"
+        return 1
+    fi
+
+    # Same per-tag Errors array activate_tags reads: an exit-0 response can still be a
+    # partial undo, and that must not be reported as complete.
+    local errors
+    errors=$(echo "${output}" | jq -r '(.Errors // [])[] | "  \(.TagKey): \(.Message)"')
+    if [ -n "${errors}" ]; then
+        print_error "Some tags could not be deactivated:"
+        echo "${errors}"
+        return 1
+    fi
+
+    print_info "Tags deactivated."
+    echo "  A backfill already applied is not reversed by this - it re-ran the tags'"
+    echo "  status at the time it ran. ${KARPENTER_NODEPOOL_TAG} is left untouched: it is"
+    echo "  your own tag and may be used outside Frugal's cost attribution."
+    return 0
+}
+
+undo_tags_only_main() {
+    if has_issue "tags-unknown"; then
+        echo
+        print_error "ce:ListCostAllocationTags is denied, so the tags' status could not be read. Nothing was deactivated."
+        echo "  Grant it to this caller and re-run."
+        return 1
+    fi
+
+    if [ "${#EKS_TAGS_ACTIVE[@]}" -eq 0 ]; then
+        print_info "No aws:eks:* cost allocation tag is active - nothing to deactivate."
+        return 0
+    fi
+
+    echo
+    print_warning "--tags-only --undo deactivates the active aws:eks:* cost allocation tags only."
+    echo "  Nothing else --tags-only can touch (there is no bucket or report in this scope)"
+    echo "  needs undoing."
+    echo
+    echo "  This script does not record which tags it activated, so this deactivates every"
+    echo "  active aws:eks:* tag - including any that were active before Frugal. The change"
+    echo "  is account-wide, and a later tag backfill would apply it to up to"
+    echo "  ${BACKFILL_MONTHS_BACK} months of history."
+
+    if [ "${ASSUME_YES}" != true ]; then
+        echo
+        if ! confirm "Deactivate ${#EKS_TAGS_ACTIVE[@]} active aws:eks:* cost allocation tag(s)? (y/N): "; then
+            print_info "No changes made."
+            exit 0
+        fi
+    fi
+
+    deactivate_tags
+}
+
 undo_main() {
+    if [ "${TAGS_ONLY}" = true ]; then
+        undo_tags_only_main
+        return $?
+    fi
+
     # enable_main treats cannot-read as fatal; undo has to as well. The denied-describe
     # path leaves state identical to "no report exists", so without this the run claims
     # to have removed a report definition and then says there was none to delete.
@@ -1169,10 +1476,13 @@ undo_main() {
 # ─── Main ─────────────────────────────────────────────────────────────────────
 
 run_audit() {
-    find_report_definition
-    audit_bucket_access
-    audit_manifest
+    if [ "${TAGS_ONLY}" != true ]; then
+        find_report_definition
+        audit_bucket_access
+        audit_manifest
+    fi
     audit_cost_allocation_tags
+    audit_karpenter_nodepool_tag
     render_audit_table
 }
 

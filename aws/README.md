@@ -41,7 +41,7 @@ The two EKS scripts are **independent**. Split cost allocation data records what
 
 Both audits are strictly read-only and never prompt. The **EKS** audit always exits 0 on findings, so it is safe to wire into CI. The **CUR** audit exits non-zero when it cannot confirm it is running in the payer account — either `organizations:DescribeOrganization` is unreadable, or the caller is a member account — so give it payer credentials, or expect a red build.
 
-> **⚠️ Neither prerequisite has a backfill**, the CUR takes up to 24 hours, and the right-sizing analysis needs a 7-day window. Enable both on day one of onboarding, not on analysis day. Unlike GKE, the telemetry here is **opt-in and billed** — a missing layer removes whole categories of analysis rather than making them less precise. [Full explanation →](EKS_PREREQUISITES.md)
+> **⚠️ Container Insights and split cost allocation data have no backfill**, the CUR takes up to 24 hours, and the right-sizing analysis needs a 7-day window. Enable both on day one of onboarding, not on analysis day. The cost allocation tags are the exception: AWS can backfill their current activation status for up to 12 months (`./frugal-cur-setup.sh --tags-only --enable`), so a customer who skips the CUR entirely can still get a bill-measured EKS trend. Unlike GKE, the telemetry here is **opt-in and billed** — a missing layer removes whole categories of analysis rather than making them less precise. [Full explanation →](EKS_PREREQUISITES.md)
 
 ## Prerequisites
 
@@ -232,7 +232,7 @@ aws iam create-role \
 
 #### Adding Accounts Later
 
-The script is idempotent - just re-run with the new account:
+The script is idempotent - just re-run with the new account (a re-run also upgrades the `FrugalExtendedReadOnly` policy in existing accounts; see [Upgrading an Existing Setup](#upgrading-an-existing-setup)):
 
 ```bash
 # Add a new account to existing setup
@@ -277,7 +277,7 @@ This creates an IAM user in the primary account with access keys, and creates IA
 
 This removes all created resources including roles, users, policies, and credentials.
 
-The two EKS scripts have their own `--undo`, and each is explicit about what it does *not* reverse — `frugal-eks-setup.sh` leaves your CloudWatch log groups (they may be your only copy of those logs), and `frugal-cur-setup.sh` leaves the S3 bucket, your billing records, the account-wide preference and tag activations that other tooling may depend on, and any Cost and Usage Report it merely adopted rather than created. Both print the commands to finish by hand rather than running them.
+The two EKS scripts have their own `--undo`, and each is explicit about what it does *not* reverse — `frugal-eks-setup.sh` leaves your CloudWatch log groups (they may be your only copy of those logs), and `frugal-cur-setup.sh` leaves the S3 bucket, your billing records, the account-wide preference and tag activations that other tooling may depend on, and any Cost and Usage Report it merely adopted rather than created. Both print the commands to finish by hand rather than running them. The one exception is `frugal-cur-setup.sh --tags-only --undo`, which does deactivate the active `aws:eks:*` tags — account-wide, including any active before Frugal, and retroactively if a tag backfill is requested afterwards. It leaves `karpenter.sh/nodepool` active.
 
 ## What the Script Does
 
@@ -320,14 +320,16 @@ Both authentication methods receive identical permissions:
 | `AmazonBedrockReadOnly` (AWS managed) | Read-only access to AWS Bedrock AI models, configuration, and diagnostics |
 | `ComputeOptimizerReadOnlyAccess` (AWS managed) | Read-only access to AWS Compute Optimizer rightsizing recommendations |
 | `AWSPriceListServiceFullAccess` (AWS managed) | Access to the AWS Price List API for service pricing data (the API is read-only) |
-| `FrugalExtendedReadOnly` (custom) | Cost Explorer, billing, CloudWatch Logs filtering/queries, Performance Insights, S3 encryption configuration, CUR report discovery, and — only with `--cur-bucket` — read access to that one CUR bucket |
+| `FrugalExtendedReadOnly` (custom) | Cost Explorer, billing, CloudWatch Logs filtering/queries, Performance Insights, S3 encryption configuration, load-balancer tags, CUR report discovery, Savings Plans reads, and — only with `--cur-bucket` — read access to that one CUR bucket |
 
 **Extended Permissions Details:**
 - **Cost Explorer & Billing**: View cost trends, analyze spending by service/region/tags
 - **CloudWatch Logs**: `logs:FilterLogEvents` for log samples, `logs:StartQuery`/`GetQueryResults`/`StopQuery` for Logs Insights queries (Lambda memory analysis)
 - **Performance Insights**: RDS database performance metrics and dimension key analysis
 - **S3 Encryption Config**: `s3:GetEncryptionConfiguration` to detect the SSE-KMS-without-bucket-key cost trap (per-object KMS calls inflate costs when bucket keys are disabled)
+- **Load balancer tags**: `elasticloadbalancing:DescribeTags` to tie each load balancer to its EKS cluster and Service for the EKS load-balancer cost trap (CT_K8S_016)
 - **CUR discovery**: `cur:DescribeReportDefinitions` to locate the Cost and Usage Report — which bucket, which prefix, which columns. Granted by every run; reveals report definitions only, never their contents
+- **Savings Plans**: `savingsplans:DescribeSavingsPlans` to see Savings Plans queued to start later, so an expiring-plan finding can say whether a replacement is already queued
 - **CUR bucket read** (only with `--cur-bucket`): `s3:GetObject`, `s3:ListBucket`, `s3:GetBucketLocation`, scoped to that one bucket. The only grant here that reads object **contents** — see the detail below
 - **Compute Optimizer**: Rightsizing recommendations for EC2, RDS, and other resources
 - **Pricing API**: Public AWS service pricing data via `pricing:DescribeServices`, `pricing:GetProducts`, `pricing:GetAttributeValues`, `pricing:ListPriceLists`, `pricing:GetPriceListFileUrl` (these are the only actions in the namespace — all read-only)
@@ -335,6 +337,22 @@ Both authentication methods receive identical permissions:
 - **Bedrock AI**: View foundation models, custom models, guardrails, knowledge bases, agents, and invocation logging
 
 Note: The `ViewOnlyAccess` policy includes read permissions for EC2, S3, RDS, Lambda, CloudWatch, and most other AWS services.
+
+#### Enable Compute Optimizer and Cost Optimization Hub on day one
+
+`ComputeOptimizerReadOnlyAccess` and `ViewOnlyAccess` let Frugal **read** AWS's own recommendations, but AWS only produces them after you opt in — and opting in is a console setting, not an IAM permission. Until you do, Frugal has no AWS rightsizing recommendations and no Savings Plan / Reserved Instance purchase suggestions. Compute Optimizer also needs about 14 days of metrics before it recommends anything, so turn both on as early as possible.
+
+From the **management account** (or, for a standalone account not in an AWS Organization, from that account, opting in for that account only):
+
+- **Compute Optimizer**: open Compute Optimizer → **Get started**, and opt in for **all accounts within the organization**.
+- **Cost Optimization Hub**: open **Billing and Cost Management → Cost Optimization Hub**, enable it, and include **member accounts**. Keep the savings estimation preference at **After discounts**.
+
+The setup script checks both (read-only) at the end of a run and prints these steps if either is not active. Run from the management account, it also warns when member accounts are left out — an Active management account alone gives recommendations for that account only. It never enrolls on your behalf. To check yourself (from the management account, `memberAccountsEnrolled` and `includeMemberAccounts` should be `true`):
+
+```bash
+aws compute-optimizer get-enrollment-status
+aws cost-optimization-hub list-enrollment-statuses --region us-east-1
+```
 
 ### 3. Authentication Methods
 
@@ -392,6 +410,20 @@ The custom `FrugalExtendedReadOnly` policy provides access to:
 - The only grant in this policy that reads object **contents**. It is what makes per-workload EKS cost attribution possible: split cost allocation data lives in the CUR itself, not in any API
 - Not granted by default. A run without `--cur-bucket` preserves a grant an earlier run made rather than silently revoking it; pointing `--cur-bucket` at a different bucket replaces it
 - If your CUR shares a bucket with unrelated data, move it to its own bucket before granting
+
+**Load balancer tags**:
+- `elasticloadbalancing:DescribeTags` for reading the tags the AWS Load Balancer Controller and the in-tree Service controller put on load balancers
+- Ties each load balancer to its EKS cluster and Kubernetes Service, which the EKS load-balancer cost trap (CT_K8S_016) needs; `ViewOnlyAccess` lists load balancers but does not include this action
+- Available in both WIF and IAM user modes
+
+**Savings Plans**:
+- `savingsplans:DescribeSavingsPlans` for reading the account's Savings Plans, including those queued to start later
+- Lets an expiring-plan finding say whether a replacement is already queued; `ViewOnlyAccess` does not include this action
+- Available in both WIF and IAM user modes
+
+### Upgrading an Existing Setup
+
+Re-running the script upgrades `FrugalExtendedReadOnly` in place: it compares the live policy with the one this version grants and, when they differ, publishes a new default policy version (removing the oldest non-default version if the account is at the 5-version limit). Re-run setup after pulling a newer version of this repository to pick up newly added permissions such as `elasticloadbalancing:DescribeTags` and `savingsplans:DescribeSavingsPlans`; nothing else changes.
 
 ## Security Features
 

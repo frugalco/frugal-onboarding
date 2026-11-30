@@ -77,6 +77,7 @@ Located in `gcp/` directory
   - Automatic BigQuery billing export detection across all projects
   - Custom storage metadata role for secure bucket listing
   - GKE cluster audit for per-workload Kubernetes cost and utilization, run automatically at the end of setup (suppress with `--skip-gke`)
+  - GKE project discovery from the detailed billing export, granting roles in every project that runs GKE (`--discover-gke-projects`)
 
 [View GCP Setup Guide →](gcp/README.md)
 
@@ -95,7 +96,8 @@ Located in `aws/` directory
   - AssumeRole-based cross-account access (no manual profile configuration)
   - IAM user with access keys (alternative option, now supports multi-account)
   - ViewOnlyAccess policy for comprehensive read permissions
-  - Custom Cost Explorer policy for billing data access
+  - Custom Cost Explorer policy for billing data access, plus load-balancer tag reads for the EKS load-balancer cost trap (CT_K8S_016)
+  - Re-running setup upgrades the custom policy in place, so existing connectors pick up newly added permissions
   - Secure cross-cloud authentication from GCP
   - EKS cluster audit for Kubernetes utilization telemetry, run automatically at the end of setup (suppress with `--skip-eks`)
   - Payer-account audit for the Cost and Usage Report and split cost allocation data, which attribute EKS spend per workload
@@ -117,7 +119,7 @@ Located in `azure/` directory
   - No role chaining needed — one service principal is valid tenant-wide
   - Client secret authentication (alternative option)
   - Built-in Reader + cost/monitoring/log roles for comprehensive read permissions
-  - Custom `FrugalExtendedReadOnly` role for Cost Management query/forecast access
+  - Custom `FrugalExtendedReadOnly` role for Cost Management query/forecast access, plus Log Analytics and Azure Monitor Logs reads for log cost attribution
   - Secure cross-cloud authentication from GCP
 
 [View Azure Setup Guide →](azure/README.md)
@@ -229,7 +231,7 @@ cd gcp
   --additional-projects "project-2,project-3"
 ```
 
-**GKE users**: the script chains into `frugal-gke-setup.sh` at the end to audit your clusters (pass `--skip-gke` to suppress). To run the audit on its own, read-only:
+**GKE users**: pass `--discover-gke-projects` to find every project with GKE spend in the detailed billing export and grant roles there too. The script chains into `frugal-gke-setup.sh` at the end to audit your clusters (pass `--skip-gke` to suppress). To run the audit on its own, read-only:
 ```bash
 cd gcp
 ./frugal-gke-setup.sh <service-account-name> <project-id> \
@@ -284,7 +286,7 @@ cd aws
 ./frugal-cur-setup.sh --audit-only
 ```
 
-> **⚠️ Enable both as early as possible** — neither has a backfill, the CUR takes up to 24 hours, and the right-sizing analysis needs a 7-day window. Unlike GKE, the telemetry here is **opt-in and billed**, so a missing prerequisite removes whole categories of analysis rather than making them less precise. See the [EKS Cost Analysis Prerequisites](aws/EKS_PREREQUISITES.md).
+> **⚠️ Enable both as early as possible** — Container Insights and split cost allocation data have no backfill, the CUR takes up to 24 hours, and the right-sizing analysis needs a 7-day window. The cost allocation tags are the exception: they can be backfilled up to 12 months after activation (`./frugal-cur-setup.sh --tags-only --enable`), so even a customer who skips the CUR can get a bill-measured EKS trend. Unlike GKE, the telemetry here is **opt-in and billed**, so a missing prerequisite removes whole categories of analysis rather than making them less precise. See the [EKS Cost Analysis Prerequisites](aws/EKS_PREREQUISITES.md).
 
 ### For Azure Users
 
@@ -396,6 +398,7 @@ All our onboarding scripts follow security best practices:
 
 ### For GCP Setup
 - `gcloud` CLI installed and authenticated (`gcloud auth login`)
+- `jq` command-line JSON processor installed
 - IAM permissions in target project(s):
   - `roles/iam.serviceAccountAdmin` (create service accounts)
   - `roles/iam.roleAdmin` (create custom roles)

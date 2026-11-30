@@ -16,11 +16,13 @@ With these prerequisites in place, Frugal reports the exact cost of each Kuberne
 |---|--------------|-------|---------------------|--------------|---------------|
 | 1 | Container Insights (`amazon-cloudwatch-observability`) | Per cluster | No | **Yes** | `./frugal-eks-setup.sh` |
 | 2 | Split Cost Allocation Data + an hourly CUR with resource IDs | Per payer account | No | Marginal (S3) | `./frugal-cur-setup.sh` **+ prerequisite 4** |
-| 3 | The six `aws:eks:*` cost allocation tags, activated | Per payer account | No | No | `./frugal-cur-setup.sh` |
+| 3 | The `aws:eks:*` and `karpenter.sh/nodepool` cost allocation tags, activated | Per payer account | No | No | `./frugal-cur-setup.sh --tags-only --enable` |
 | 4 | Read access to the CUR bucket (`s3:GetObject`, `s3:ListBucket`, `s3:GetBucketLocation`) | Per payer account | No | No | `./frugal-aws-setup.sh --cur-bucket` |
 | 4b | `cur:DescribeReportDefinitions`, to find the report | Per payer account | No | No | Granted by **every** `./frugal-aws-setup.sh` run |
 
 Prerequisite 1 buys **utilisation**. Prerequisites 2–4 buy **precise cost attribution**. They are independent: neither substitutes for the other, and each is useful without the other.
+
+**Prerequisite 3 is independent of prerequisite 2.** Activating the cost allocation tags needs no CUR and no S3 bucket — only `ce:ListCostAllocationTags` to read the tags' status and `ce:UpdateCostAllocationTagsStatus` to change it, plus the script's payer check (`sts:GetCallerIdentity`, `organizations:DescribeOrganization`); the backfill offer also uses `ce:ListCostAllocationTagBackfillHistory` and `ce:StartCostAllocationTagBackfill`. On an estate that skips the CUR entirely (no prerequisite 2), activating `aws:eks:cluster-name` — or, on a Karpenter estate, `karpenter.sh/nodepool` (see [when that works](#the-karpenter-tag-if-you-have-no-awseksclustername)) — still gives Frugal a bill-measured EKS cost trend from Cost Explorer alone. Run `./frugal-cur-setup.sh --tags-only --enable` to activate just the tags, skipping every bucket/CUR step.
 
 ---
 
@@ -198,9 +200,28 @@ More than people expect, and worth measuring before you commit. A **two-node, el
 
 AWS-generated cost allocation tags are **inactive by default**. An inactive tag still appears on the resource; it simply does not appear as a column in the CUR. All six `aws:eks:*` tags must be activated explicitly.
 
+This prerequisite is independent of prerequisite 2 above — activating it needs no CUR and no S3 bucket — only `ce:ListCostAllocationTags` to read the tags' status and `ce:UpdateCostAllocationTagsStatus` to change it, plus the script's payer check (`sts:GetCallerIdentity`, `organizations:DescribeOrganization`); the backfill offer also uses `ce:ListCostAllocationTagBackfillHistory` and `ce:StartCostAllocationTagBackfill`. If `ce:ListCostAllocationTags` is denied, `--tags-only --enable` stops with an error rather than activating nothing. On an estate that never sets up the CUR at all, activating these tags (or, on a Karpenter estate, the `karpenter.sh/nodepool` tag — see below) is what gives Frugal a bill-measured EKS cost trend from Cost Explorer, instead of an estimate with no bill to anchor it. Run it on its own with:
+
+```bash
+./frugal-cur-setup.sh --tags-only --enable
+```
+
+`--tags-only` is a scope modifier: it combines with `--audit-only`, `--enable` or `--undo` and skips every bucket/CUR step, touching only the cost allocation tags.
+
 ### The failure mode
 
 This is the one that produces the most confusing symptom. With SCAD enabled but the tags inactive, the CUR **does** contain split line items — so the report looks correctly configured — but every row's workload identity is blank. Frugal then sees cluster-level cost with no way to attribute it, which is indistinguishable from SCAD being off.
+
+### The Karpenter tag, if you have no `aws:eks:cluster-name`
+
+Karpenter stamps `karpenter.sh/nodepool=<pool>` on every EC2 instance and EBS volume it launches. It's a `UserDefined` cost allocation tag, not `AWSGenerated`, so it doesn't appear in the six-tag list above — `./frugal-cur-setup.sh --audit-only` checks it separately and reports it if it's present but inactive, offering to activate it in `--enable`. Frugal maps its pool names to clusters via the live topology, which gives a bill-measured EKS trend on a Karpenter estate even with `aws:eks:cluster-name` never activated.
+
+It works only when two things hold:
+
+- **Karpenter v1.** Earlier versions tag `karpenter.sh/provisioner-name`, which Frugal doesn't read.
+- **Pool names that tell clusters apart.** Cost Explorer reports dollars per tag *value*, so a pool name used in several clusters (a `default` pool everywhere) can't be split between them; its dollars stay unattributed. Frugal uses the tag only when pools unique to one cluster reach at least half the estate's clusters; otherwise it stays on its estimate.
+
+If your pool names repeat across clusters, add a cluster tag to each `EC2NodeClass` instead (`spec.tags`, any key whose **value** is the cluster name) and activate that key the same way.
 
 ### How to check and enable
 
@@ -208,16 +229,41 @@ This is the one that produces the most confusing symptom. With SCAD enabled but 
 aws ce list-cost-allocation-tags --type AWSGenerated \
   --query "CostAllocationTags[?starts_with(TagKey,'aws:eks:')].[TagKey,Status]" --output table
 
+aws ce list-cost-allocation-tags --type UserDefined \
+  --query "CostAllocationTags[?TagKey=='karpenter.sh/nodepool'].[TagKey,Status]" --output table
+
 aws ce update-cost-allocation-tags-status --cost-allocation-tags-status \
   TagKey=aws:eks:cluster-name,Status=Active \
   TagKey=aws:eks:namespace,Status=Active \
   TagKey=aws:eks:node,Status=Active \
   TagKey=aws:eks:workload-name,Status=Active \
   TagKey=aws:eks:workload-type,Status=Active \
-  TagKey=aws:eks:deployment,Status=Active
+  TagKey=aws:eks:deployment,Status=Active \
+  TagKey=karpenter.sh/nodepool,Status=Active
 ```
 
-Activation applies from the current month forward. As with everything else on this page: no backfill.
+### Unlike the rest of this page, these tags CAN be backfilled
+
+Activation applies from the current month forward by default, but AWS lets the **management account** backfill a cost allocation tag's *current* activation status for **up to 12 months**:
+
+```bash
+aws ce start-cost-allocation-tag-backfill --backfill-from 2025-10-01T00:00:00Z
+```
+
+Limits:
+- **one request per 24 hours**, and none while another is already in progress — check with `aws ce list-cost-allocation-tag-backfill-history` (`BackfillStatus`: `PROCESSING` / `SUCCEEDED` / `FAILED`);
+- `--backfill-from` must be the **first of a month**, and the twelve months include the current one — requesting in December, the earliest start is January of the same year;
+- it only recovers cost where the tag was **actually on the resource** at the time — a tag activated today doesn't retroactively appear on a resource that never carried it;
+- a backfill re-applies the **current status of every active cost allocation tag**, not only the EKS/Karpenter ones — deactivating an unrelated tag and then backfilling removes it from history too;
+- Cost Explorer, the CUR and Data Exports all refresh within about 24 hours of the backfill succeeding.
+
+`./frugal-cur-setup.sh --enable` (with or without `--tags-only`) offers this backfill automatically right after a successful tag activation, honors `--yes`, and skips the offer if one is already `PROCESSING`. A denied or rate-limited backfill call is reported as a warning, not a failure — the tag activation itself already succeeded.
+
+Extra IAM permissions needed for this: `ce:StartCostAllocationTagBackfill` and `ce:ListCostAllocationTagBackfillHistory`.
+
+See [AWS docs: Backfill cost allocation tags](https://docs.aws.amazon.com/awsaccountbilling/latest/aboutv2/cost-allocation-backfill.html) and the [CLI reference](https://docs.aws.amazon.com/cli/latest/reference/ce/start-cost-allocation-tag-backfill.html).
+
+**Split Cost Allocation Data (§2) and Container Insights (§1) still have no backfill** — this is specific to cost allocation tags.
 
 ---
 
@@ -307,6 +353,8 @@ Usage: ./frugal-cur-setup.sh [options]
   --audit-only             Audit and stop; never prompts, never changes anything (default)
   --enable                 Create/repair the CUR, activate the tags, grant bucket access
   --undo                   Remove what this script created; explains what it cannot undo
+  --tags-only              Scope modifier: skip the bucket/CUR steps, touch only the
+                           cost allocation tags (--undo deactivates them instead)
   --yes                    Non-interactive; requires --enable or --undo
   -h, --help               Show help
 ```
@@ -320,6 +368,9 @@ Usage: ./frugal-cur-setup.sh [options]
 # Configure everything, including the cross-account bucket grant
 ./frugal-cur-setup.sh --enable \
   --frugal-role-arn arn:aws:iam::123456789012:role/frugal-readonly
+
+# Just the cost allocation tags - no CUR, no bucket, no S3 permissions needed
+./frugal-cur-setup.sh --tags-only --enable
 ```
 
 The audit reports the report definition's settings, whether split line items are **actually present in the latest manifest** (not merely requested), the tag activation state, the bucket policy state, and the report's size. Row count needs `--count-rows`, which downloads the report — it is left opt-in because on a large estate that is a slow and non-trivial transfer.
@@ -327,6 +378,8 @@ The audit reports the report definition's settings, whether split line items are
 If a correctly configured CUR already exists under another name, the audit **adopts it** rather than proposing a second one. `--report-name` only matters when there is nothing suitable to adopt.
 
 **`--undo` cannot undo the preference.** It removes the bucket-policy grant it added, and the report definition **only if this script created it**. A report that already existed and satisfied the requirements is adopted rather than replaced, and adopting it does not make it ours to delete — `--undo` leaves it alone and prints the command if you want it gone anyway. It also deliberately does not turn off the split cost allocation preference — that setting may predate Frugal and may feed other tooling — and it does not delete the bucket or its contents, which are your billing records.
+
+**`--tags-only --undo` is the exception that does touch tags.** It deactivates every `aws:eks:*` tag the audit finds active — account-wide, and including tags that were active before Frugal, because the script keeps no record of which ones it activated. It leaves `karpenter.sh/nodepool` active, does not reverse a backfill that already ran, and prompts first unless `--yes`. A backfill requested after the undo would carry the deactivation into up to 12 months of history.
 
 ### They run automatically
 

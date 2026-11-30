@@ -3,6 +3,8 @@
 # Script to configure AWS with read-only access to various services for monitoring and cost analysis
 # Supports both IAM user with access keys and Workload Identity Federation (WIF)
 # Usage: ./frugal-aws-setup.sh <role-name> <account-id> [options]
+# Re-running the script is safe: it upgrades the FrugalExtendedReadOnly policy in place
+# (a new default policy version) whenever the permissions it grants have changed.
 
 set -euo pipefail
 
@@ -1263,13 +1265,22 @@ create_extended_policy() {
 
     print_info "Checking for custom extended permissions policy..."
 
-    # Policy document with billing, CloudWatch Logs, Performance Insights, and S3 encryption config permissions
+    # Policy document with billing, CloudWatch Logs, Performance Insights, S3 encryption config,
+    # load-balancer tag and Savings Plans permissions
+    #
+    # `elasticloadbalancing:DescribeTags` is not in ViewOnlyAccess. It lets Frugal read the
+    # controller tags that tie a load balancer to its EKS cluster and Service (the EKS
+    # load-balancer trap, CT_K8S_016).
     #
     # `cur:DescribeReportDefinitions` is granted unconditionally rather than alongside
     # --cur-bucket, because it is what FINDS the bucket. Gating discovery on already
     # knowing the bucket name is circular; and on its own the permission only lists
     # report definitions (bucket, prefix, enabled columns) — reading the CUR still
     # needs the s3:GetObject grant in the CurBucketRead statement below.
+    #
+    # `savingsplans:DescribeSavingsPlans` is not in ViewOnlyAccess (verified against its
+    # current version). It lets Frugal see Savings Plans queued to start later, so an
+    # expiring-plan finding can say whether a replacement is already queued.
     local policy_document='{
         "Version": "2012-10-17",
         "Statement": [
@@ -1281,6 +1292,7 @@ create_extended_policy() {
                     "ce:Get*",
                     "ce:List*",
                     "cur:DescribeReportDefinitions",
+                    "savingsplans:DescribeSavingsPlans",
                     "account:GetAccountInformation",
                     "billing:Get*",
                     "organizations:Describe*",
@@ -1316,6 +1328,14 @@ create_extended_policy() {
                     "s3:GetEncryptionConfiguration"
                 ],
                 "Resource": "*"
+            },
+            {
+                "Sid": "LoadBalancerTags",
+                "Effect": "Allow",
+                "Action": [
+                    "elasticloadbalancing:DescribeTags"
+                ],
+                "Resource": "*"
             }
         ]
     }'
@@ -1343,7 +1363,7 @@ create_extended_policy() {
     create_output=$(aws iam create-policy \
         --policy-name "$policy_name" \
         --policy-document "$policy_document" \
-        --description "Extended read-only permissions for Cost Explorer, billing, CloudWatch Logs, Performance Insights, and S3 encryption configuration" \
+        --description "Extended read-only permissions for Cost Explorer, billing, CloudWatch Logs, Performance Insights, S3 encryption configuration, load balancer tags, and Savings Plans" \
         --tags "Key=Purpose,Value=FrugalIntegration" "Key=CreatedBy,Value=frugal-aws-setup" 2>&1)
 
     if [ $? -eq 0 ]; then
@@ -1549,9 +1569,9 @@ display_plan() {
     # Show custom policy for both WIF and IAM user modes
     local custom_policy_arn="arn:aws:iam::${ACCOUNT_ID}:policy/FrugalExtendedReadOnly"
     if echo "$current_policies" | grep -q "^${custom_policy_arn}$"; then
-        print_table_row "✓" "FrugalExtendedReadOnly (custom)" "Cost Explorer, billing, CloudWatch Logs filtering/queries, Performance Insights, and S3 encryption configuration"
+        print_table_row "✓" "FrugalExtendedReadOnly (custom)" "Cost Explorer, billing, CloudWatch Logs filtering/queries, Performance Insights, S3 encryption configuration, load balancer tags, and Savings Plans"
     else
-        print_table_row "+" "FrugalExtendedReadOnly (custom)" "Cost Explorer, billing, CloudWatch Logs filtering/queries, Performance Insights, and S3 encryption configuration"
+        print_table_row "+" "FrugalExtendedReadOnly (custom)" "Cost Explorer, billing, CloudWatch Logs filtering/queries, Performance Insights, S3 encryption configuration, load balancer tags, and Savings Plans"
     fi
     
     print_table_footer
@@ -1647,6 +1667,8 @@ display_summary() {
     echo "  - CloudWatch Logs Insights (StartQuery/GetQueryResults/StopQuery) for Lambda memory analysis"
     echo "  - RDS Performance Insights metrics and dimension keys"
     echo "  - S3 GetEncryptionConfiguration for SSE-KMS bucket key cost analysis"
+    echo "  - Elastic Load Balancing DescribeTags for EKS load balancer cost analysis"
+    echo "  - Savings Plans DescribeSavingsPlans for spotting renewals queued to start later"
     local cur_grant="$CUR_BUCKET"
     if [ -z "$cur_grant" ]; then
         cur_grant=$(read_cur_grant_bucket)
@@ -2086,6 +2108,137 @@ run_eks_audit() {
     bash "$eks_script" --audit-only || true
 }
 
+# Maps a failed enrollment-status call to a short reason. OptInRequired means not
+# enrolled. AccessDenied means the credentials running this script cannot read the
+# status - not Frugal's role, and not that the service is off - so it is reported as
+# unknown. Anything else is reported verbatim so an unexpected failure is never
+# mistaken for a routine "not enrolled".
+describe_enrollment_error() {
+    local output="$1"
+
+    case "$output" in
+        *AccessDenied*)
+            echo "could not be checked (access denied for the credentials running this script; it may already be enabled)"
+            ;;
+        *OptInRequired*)
+            echo "not enrolled"
+            ;;
+        *)
+            echo "could not be checked: $(echo "$output" | head -n 1)"
+            ;;
+    esac
+}
+
+# Compute Optimizer and Cost Optimization Hub only produce recommendations after an
+# opt-in, which is not an IAM permission: ComputeOptimizerReadOnlyAccess and
+# ViewOnlyAccess let Frugal READ them, but there is nothing to read until the customer
+# enrolls. Read-only by design - this script must never enroll on the customer's behalf.
+#
+# WARN, never fail: runs after the role exists, and every call is guarded so neither
+# `set -e` nor a missing CLI subcommand can abort before display_summary.
+check_recommendation_enrollment() {
+    local region co_output co_state co_members coh_output coh_state coh_members err_file
+    local is_management=false management_account caller_account co_ok=false coh_ok=false
+
+    region=$(aws configure get region 2>/dev/null || true)
+    [ -z "$region" ] && region="${AWS_REGION:-${AWS_DEFAULT_REGION:-us-east-1}}"
+
+    # An Active management account can still leave every member account out, and then
+    # Frugal sees recommendations for the management account only. Member coverage is
+    # only meaningful there; a standalone or member account has no members to enroll.
+    management_account=$(aws organizations describe-organization \
+        --query Organization.MasterAccountId --output text 2>/dev/null || true)
+    caller_account=$(aws sts get-caller-identity --query Account --output text 2>/dev/null || true)
+    if [ -n "$management_account" ] && [ "$management_account" = "$caller_account" ]; then
+        is_management=true
+    fi
+
+    echo
+    print_info "Checking Compute Optimizer and Cost Optimization Hub enrollment (read-only)..."
+
+    # stderr goes to its own file so a CLI warning on a successful call cannot become the
+    # parsed status; it is only read when the call fails.
+    err_file=$(mktemp 2>/dev/null) || err_file=/dev/null
+
+    # Enrollment is account-wide, so any region answers for Compute Optimizer.
+    # Output is "<status> <memberAccountsEnrolled>", e.g. "Active false".
+    if co_output=$(aws compute-optimizer get-enrollment-status --region "$region" \
+            --query "join(' ', [status, to_string(memberAccountsEnrolled)])" \
+            --output text 2>"$err_file"); then
+        co_state="${co_output%% *}"
+        co_members="${co_output#* }"
+    else
+        co_state=$(describe_enrollment_error "$(cat "$err_file" 2>/dev/null)")
+        co_members=""
+    fi
+
+    # Cost Optimization Hub is served from us-east-1 only. An account that never
+    # enrolled has no item, rendered here as "None".
+    # Output is "<status> <includeMemberAccounts>", e.g. "Active true".
+    if coh_output=$(aws cost-optimization-hub list-enrollment-statuses --region us-east-1 \
+            --query "join(' ', [items[0].status || 'None', to_string(includeMemberAccounts)])" \
+            --output text 2>"$err_file"); then
+        coh_state="${coh_output%% *}"
+        coh_members="${coh_output#* }"
+        [ "$coh_state" = "None" ] && coh_state="not enrolled"
+    else
+        coh_state=$(describe_enrollment_error "$(cat "$err_file" 2>/dev/null)")
+        coh_members=""
+    fi
+    [ "$err_file" != /dev/null ] && rm -f "$err_file"
+
+    if [ "$co_state" != "Active" ]; then
+        print_warning "Compute Optimizer: ${co_state}"
+    elif [ "$is_management" != true ] || [ "$co_members" = "true" ]; then
+        print_info "✓ Compute Optimizer: Active"
+        co_ok=true
+    elif [ "$co_members" = "false" ]; then
+        print_warning "Compute Optimizer: Active for the management account only - member accounts are not enrolled"
+    else
+        print_warning "Compute Optimizer: Active, but member-account enrollment could not be confirmed (${co_members})"
+    fi
+    if [ "$coh_state" != "Active" ]; then
+        print_warning "Cost Optimization Hub: ${coh_state}"
+    elif [ "$is_management" != true ] || [ "$coh_members" = "true" ]; then
+        print_info "✓ Cost Optimization Hub: Active"
+        coh_ok=true
+    elif [ "$coh_members" = "false" ]; then
+        print_warning "Cost Optimization Hub: Active for the management account only - member accounts are not included"
+    else
+        print_warning "Cost Optimization Hub: Active, but member-account coverage could not be confirmed (${coh_members})"
+    fi
+
+    if [ "$co_ok" = true ] && [ "$coh_ok" = true ]; then
+        return 0
+    fi
+
+    print_warning ""
+    print_warning "Enable these today. Without them Frugal has no AWS rightsizing recommendations"
+    print_warning "and no Savings Plan / Reserved Instance purchase suggestions. Enrolling is a"
+    print_warning "console opt-in, not a permission - this script does not do it for you."
+    if [ "$co_ok" != true ]; then
+        print_warning ""
+        print_warning "Compute Optimizer:"
+        print_warning "  • Sign in to the management account → Compute Optimizer → Get started"
+        print_warning "  • Opt in for all accounts within this organization"
+        print_warning "  • Not in an AWS Organization? Do this from this account and opt in for this account only"
+        print_warning "  • It needs about 14 days of metrics before it recommends anything"
+    fi
+    if [ "$coh_ok" != true ]; then
+        print_warning ""
+        print_warning "Cost Optimization Hub:"
+        print_warning "  • Sign in to the management account → Billing and Cost Management → Cost Optimization Hub"
+        print_warning "  • Enable it and include all member accounts"
+        print_warning "  • Not in an AWS Organization? Do this from this account and opt in for this account only"
+        print_warning "  • Keep the savings estimation preference at \"After discounts\""
+    fi
+    print_warning ""
+    print_info "To confirm afterwards (both should report Active; from the management account,"
+    print_info "memberAccountsEnrolled and includeMemberAccounts should also be true):"
+    echo "  aws compute-optimizer get-enrollment-status"
+    echo "  aws cost-optimization-hub list-enrollment-statuses --region us-east-1"
+}
+
 # Main execution
 main() {
     if [ "$UNDO_MODE" = true ]; then
@@ -2134,6 +2287,8 @@ main() {
         # Runs BEFORE display_summary so the credentials the customer needs are the last
         # thing on screen, not buried above a page of cluster tables.
         run_eks_audit
+
+        check_recommendation_enrollment
 
         display_summary
     fi
